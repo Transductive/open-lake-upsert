@@ -154,6 +154,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       assertEquals(processed.path("consumer").asText(), sink)
       assertEquals(processed.path("dataset").asText(), source)
       assertEquals(processed.path("spark_batch").path("batch_id").asLong(), 1L)
+      assertEquals(processed.at("/spark_batch/engine_version").asText(), spark.version)
       assertEquals(spark.streams.listListeners().toSet, original)
 
       events.clear()

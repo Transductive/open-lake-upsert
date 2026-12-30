@@ -78,15 +78,16 @@ includes the block switched off. To toggle it from the environment, use
 
 The listener observes a single incremental Iceberg stream on the main branch.
 It reads snapshot metadata on the driver and sends progress, snapshot IDs and
-batch metrics in the background. It sends no row payloads. Delivery is best
-effort. A server outage can leave gaps in reporting while upserts continue.
+batch metrics in the background. It sends no row payloads. The
+`spark_batch.engine_version` field identifies the running Spark version.
+Delivery is best effort. A server outage can leave gaps in reporting while upserts continue.
 Each automatic restart creates a new reporting run with the same consumer name.
 
 For HTTP basic authentication, set `LAKECURSOR_BASIC_USER` and
 `LAKECURSOR_BASIC_PASSWORD_FILE` (or `LAKECURSOR_BASIC_PASSWORD`) in the driver
-environment. Keep credentials out of the endpoint URL. See the
-[Lakecursor reader guide](https://github.com/Transductive/lakecursor/blob/v0.0.2/apache-spark/apache-iceberg/v3.5/README.md#deployment)
-for proxy settings and the additional transport JAR required for gRPC.
+environment. Keep credentials out of the endpoint URL. For a forward proxy,
+set `LAKECURSOR_PROXY_URL`. For gRPC, add `lakecursor-grpc-0.0.3.jar` from
+the [same SDK release](https://github.com/Transductive/lakecursor/releases/tag/v0.0.3).
 
 ### Type checks before sink DDL
 
@@ -495,11 +496,12 @@ sbt microbatchUpsert/package
 Each directory also has its own `build.sbt`. Run `sbt package` there to build just
 that project's JAR under `target/scala-2.13/`.
 
-The Spark build downloads the pinned Lakecursor v0.0.2 source archive from
-`codeload.github.com` and checks its SHA-256 digest. It compiles the Java
-reader from Lakecursor's Spark 3.5 module against this project's Spark 4.1
-and Iceberg versions. The Spark JAR includes the reader even when reporting is
-off. HTTP(S) reporting needs no extra `--jars` argument. DuckDB builds separately.
+The Spark build verifies the SHA-256 digest of the
+[Lakecursor v0.0.3 SDK](https://github.com/Transductive/lakecursor/releases/tag/v0.0.3)
+and uses `tar` to extract `lakecursor-spark-iceberg-4.1_2.13-0.0.3.jar`.
+It bundles this [Spark 4.1 reader](https://github.com/Transductive/lakecursor/blob/v0.0.3/apache-spark/apache-iceberg/v4.1.x/README.md)
+in the application JAR. HTTP(S) reporting needs no extra `--jars` argument.
+DuckDB builds independently.
 
 ## Run Spark
 
