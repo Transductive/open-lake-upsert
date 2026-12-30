@@ -1,8 +1,9 @@
-# Spark upsert guide
+# Iceberg upserts with Spark
 
 [Overview](../README.md) · [YAML settings](#pipeline-settings) · [Basis image](#run-spark-on-basis) · [spark-submit](#run-spark) · [Recovery](#automatic-restarts)
 
-Use this guide to configure a pipeline and inspect the SQL it runs. Commands
+This guide covers the default Iceberg pipeline. For Delta Lake, see
+[Delta Change Data Feed](delta.md). Commands
 start in the repository root. Spark reads YAML on the driver and expands
 `${NAME}` from the driver's environment.
 

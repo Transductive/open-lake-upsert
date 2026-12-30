@@ -1,0 +1,21 @@
+engine: spark
+format: delta
+
+# Use a persistent Hive metastore configured for your cluster.
+spark:
+  spark.sql.catalogImplementation: hive
+
+source:
+  # The source owner must enable Delta Change Data Feed.
+  table: spark_catalog.raw.customers
+stream:
+  checkpoint: ${CHECKPOINT_LOCATION}
+  trigger: 1 minute
+  maxRestarts: 3
+  dropCheckpointWhenSinkRecreated: false
+sink:
+  table: spark_catalog.curated.customers
+  evolveSchema: false
+merge:
+  # Commit version orders the changes, including physical deletes.
+  primaryKeys: [customer_id]

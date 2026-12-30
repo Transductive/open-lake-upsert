@@ -6,7 +6,11 @@ class ConfigSuite extends munit.FunSuite {
       "CHECKPOINT_LOCATION" -> "/tmp/upsert")
     def read(name: String): Config =
       Config.parse(java.nio.file.Files.readString(java.nio.file.Paths.get(s"examples/$name.yaml")), env)
+    val delta = read("delta")
+    assert(delta.isDelta && delta.orderBy.isEmpty)
+    assertEquals(delta.merge.primaryKeys, Seq("customer_id"))
     val rest = read("rest")
+    assertEquals(rest.format, "iceberg")
     assertEquals(rest.merge.softDelete, Some(SoftDelete("is_deleted")))
     assertEquals(rest.source.options("streaming-skip-delete-snapshots"), "true")
     val glue = read("glue")
@@ -20,6 +24,29 @@ class ConfigSuite extends munit.FunSuite {
     val custom = read("custom")
     assert(custom.merge.sql.isDefined && custom.sink.createSql.isDefined)
     assertEquals(custom.sink.sortOrder, Seq("customer_id ASC", "event_seq DESC NULLS LAST"))
+  }
+
+  test("Delta uses CDF ordering and rejects conflicting options and Iceberg-only settings") {
+    val config = Config(Source("raw.events"), Stream("/tmp/checkpoint"), Merge(Seq("id")), format = "delta")
+    config.validate()
+    config.copy(source = Source("raw.events", Map("readChangeFeed" -> "true"))).validate()
+    Seq(
+      config.copy(format = "unknown"),
+      config.copy(sink = Sink(mergeMode = Some("cow"))),
+      config.copy(sink = Sink(formatVersion = Some("3"))),
+      config.copy(sink = Sink(sortOrder = Seq("id ASC"))),
+      config.copy(source = Source("raw.events", Map("READCHANGEFEED" -> "false"))),
+      config.copy(source = Source("raw.events", Map("skipChangeCommits" -> "true"))),
+      config.copy(merge = Merge()),
+      config.copy(merge = Merge(Seq("id"), Seq("sequence"))),
+      config.copy(merge = Merge(Seq("id"), softDelete = Some(SoftDelete("deleted")))),
+      config.copy(lakecursor = Lakecursor(enabled = true, endpoint = "http://localhost"))
+    ).foreach(bad => intercept[IllegalArgumentException](bad.validate()))
+    val preview = BatchSql.generate(config, Seq("id", "name"), "curated.events")
+    assert(preview.dedupe.contains("`_commit_version` DESC"))
+    assert(preview.merge.contains("THEN DELETE"))
+    assert(preview.merge.contains("INSERT (`id`, `name`)"))
+    assert(!preview.merge.contains("_commit_timestamp"))
   }
 
   private val yaml = """

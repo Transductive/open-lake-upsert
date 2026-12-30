@@ -3,25 +3,13 @@ package openlakeupsert
 import org.apache.iceberg.Schema
 import org.apache.iceberg.spark.SparkSchemaUtil
 import org.apache.iceberg.types.Type
-import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, MapType, ShortType, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, MapType, ShortType, StructType}
 import org.slf4j.LoggerFactory
 import scala.jdk.CollectionConverters._
 
+/** Iceberg-specific type conversions. Shared SQL checks live in SqlValidation. */
 private[openlakeupsert] object SinkSchema {
   private val log = LoggerFactory.getLogger(getClass)
-
-  private def sqlType(t: DataType): String = if (t == TimestampType) "TIMESTAMP_LTZ" else t.sql
-
-  // Spark can render TIMESTAMP_LTZ as TIMESTAMP and parse it back as TIMESTAMP_NTZ.
-  // Compare the parsed command with the intended types before publishing any DDL.
-  def validateTypes(sink: TableRef, expected: StructType, parsed: StructType): Unit = {
-    require(expected.fieldNames.sameElements(parsed.fieldNames), s"Generated DDL changed column names in ${sink.sql}")
-    expected.zip(parsed).foreach { case (before, after) =>
-      require(DataType.equalsIgnoreNullability(before.dataType, after.dataType),
-        s"Generated DDL for ${sink.sql} changes column '${before.name}' from ${sqlType(before.dataType)} " +
-          s"to ${sqlType(after.dataType)}. Check spark.sql.timestampType or supply an explicit sink schema")
-    }
-  }
 
   // Spark accepts narrow integers in DDL, but they come back as INT on restart.
   def checkStorageTypes(sink: TableRef, parsed: StructType): Unit = {

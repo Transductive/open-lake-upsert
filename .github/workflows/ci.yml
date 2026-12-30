@@ -64,3 +64,10 @@ jobs:
             --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
             -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=21 -e LAKECURSOR_ENDPOINT=http://127.0.0.1:7878 \
             open-lake-upsert:ci-lakecursor bash /tests/basis-smoke.sh
+      - name: Verify Delta Change Data Feed updates and deletes after restart
+        run: |
+          docker build --target delta -f Dockerfile -t open-lake-upsert:ci-delta ../..
+          docker run --rm --network none --hostname localhost --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=17 \
+            open-lake-upsert:ci-delta bash /tests/delta-smoke.sh

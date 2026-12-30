@@ -1,7 +1,6 @@
 package openlakeupsert
 
 import java.util.UUID
-import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedIdentifier, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.analysis.{MultiAlias, Star, UnresolvedAlias, UnresolvedAttribute}
@@ -9,11 +8,10 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, NamedExpression}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, InsertAction, InsertStarAction, Project, SetOperation, Union, UpdateAction, UpdateStarAction}
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LogicalPlan, MergeIntoTable, SubqueryAlias, UnresolvedWith}
-import org.apache.spark.sql.catalyst.plans.logical.{SetWriteDistributionAndOrdering, SortOrderParserUtil}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.connector.catalog.{SupportsRowLevelOperations, TableCapability}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperation, RowLevelOperationBuilder, RowLevelOperationInfo}
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import scala.util.control.NonFatal
 
@@ -24,34 +22,44 @@ private[openlakeupsert] object SqlValidation {
       case NonFatal(e) => throw new IllegalArgumentException(s"Invalid $setting. ${e.getMessage}", e)
     }
 
-  def renderCreate(spark: SparkSession, ddl: String, source: TableRef, sink: TableRef): String =
+  private def sqlType(t: DataType): String = if (t == TimestampType) "TIMESTAMP_LTZ" else t.sql
+
+  // Spark can render TIMESTAMP_LTZ as TIMESTAMP and parse it back as TIMESTAMP_NTZ.
+  // Compare the parsed command with the intended types before publishing any DDL.
+  def validateTypes(sink: TableRef, expected: StructType, parsed: StructType): Unit = {
+    require(expected.fieldNames.sameElements(parsed.fieldNames), s"Generated DDL changed column names in ${sink.sql}")
+    expected.zip(parsed).foreach { case (before, after) =>
+      require(DataType.equalsIgnoreNullability(before.dataType, after.dataType),
+        s"Generated DDL for ${sink.sql} changes column '${before.name}' from ${sqlType(before.dataType)} " +
+          s"to ${sqlType(after.dataType)}. Check spark.sql.timestampType or supply an explicit sink schema")
+    }
+  }
+
+  def renderCreate(spark: SparkSession, ddl: String, source: TableRef, sink: TableRef, provider: String): String =
     checking("sink.createSql") {
       val parser = spark.sessionState.sqlParser
       val marker = "sink_" + UUID.randomUUID().toString.replace("-", "")
       val template = ddl.replace("{{source}}", source.sql)
-      val message = "Expected one CREATE TABLE [IF NOT EXISTS] {{sink}} (...) USING iceberg"
+      val message = s"Expected one CREATE TABLE [IF NOT EXISTS] {{sink}} (...) USING $provider"
       parser.parsePlan(template.replace("{{sink}}", marker)) match {
         case create: CreateTable =>
           require(create.name match {
             case id: UnresolvedIdentifier => id.nameParts == Seq(marker)
             case _ => false
           }, message)
-          require(create.columns.nonEmpty && create.tableSpec.provider.exists(_.equalsIgnoreCase("iceberg")), message)
+          require(create.columns.nonEmpty && create.tableSpec.provider.exists(_.equalsIgnoreCase(provider)), message)
         case _ => throw new IllegalArgumentException(message)
       }
       template.replace("{{sink}}", sink.sql)
     }
 
-  def analyzeCreate(spark: SparkSession, sql: String, sink: TableRef): CreateTable = {
+  def analyzeCreate(spark: SparkSession, sql: String, sink: TableRef, provider: String): CreateTable = {
     val plan = spark.sessionState.sqlParser.parsePlan(sql)
     spark.sessionState.executePlan(plan).analyzed match {
       case create: CreateTable if create.tableName == sink.id &&
-          create.tableSpec.provider.exists(_.equalsIgnoreCase("iceberg")) =>
-        // Check the plugin's transforms before Spark can publish a new sink.
-        SinkSchema.checkStorageTypes(sink, create.tableSchema)
-        Spark3Util.toPartitionSpec(SparkSchemaUtil.convert(create.tableSchema), create.partitioning.toArray)
+          create.tableSpec.provider.exists(_.equalsIgnoreCase(provider)) =>
         create
-      case _ => throw new IllegalArgumentException(s"Expected CREATE TABLE ${sink.sql} (...) USING iceberg")
+      case _ => throw new IllegalArgumentException(s"Expected CREATE TABLE ${sink.sql} (...) USING $provider")
     }
   }
 
@@ -62,15 +70,6 @@ private[openlakeupsert] object SqlValidation {
         StructType(add.columnsToAdd.map(c => StructField(c.colName, c.dataType, c.nullable)))
       case _ => throw new IllegalArgumentException("Expected ALTER TABLE ... ADD COLUMNS for top-level fields")
     }
-
-  def analyzeSort(spark: SparkSession, sql: String, schema: StructType): Unit = {
-    spark.sessionState.sqlParser.parsePlan(sql) match {
-      case order: SetWriteDistributionAndOrdering if order.sortOrder.nonEmpty =>
-        new SortOrderParserUtil().collectSortOrder(SparkSchemaUtil.convert(schema), order.sortOrder)
-        ()
-      case _ => throw new IllegalArgumentException("Expected a WRITE ORDERED BY clause")
-    }
-  }
 
   // Live tables resolve through Spark's catalog. Only substitute a relation for an
   // uncommitted CREATE or ADD COLUMNS. Never run the command during verification.

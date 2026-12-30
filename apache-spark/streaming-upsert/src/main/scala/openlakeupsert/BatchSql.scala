@@ -33,10 +33,11 @@ object BatchSql {
 
   private[openlakeupsert] def build(config: Config, columns: Seq[String], sink: String,
       inputView: String, outputView: String, mapping: SqlValidation.Mapping, schema: Option[StructType]): BatchSql = {
-    val projected = mapping.projected.getOrElse(columns)
+    val inputs = if (config.isDelta) DeltaChanges.input(columns) else columns
+    val projected = mapping.projected.getOrElse(inputs)
     // Keep helper names readable without shadowing a source column.
     var prefix = "__olu_"
-    while ((columns ++ projected).exists(_.regionMatches(true, 0, prefix, 0, prefix.length))) prefix += "_"
+    while ((inputs ++ projected).exists(_.regionMatches(true, 0, prefix, 0, prefix.length))) prefix += "_"
     val active = prefix + "latest_active"
     val input = quote(inputView)
     val output = quote(outputView)
@@ -50,11 +51,12 @@ object BatchSql {
       }
     }
     val query = config.dedupe.sql match {
-      case Some(sql) => customQuery(config, sql, input, columns, projected, active, prefix + "count", deleted)
-      case None => rankedQuery(config, input, columns, active, prefix + "rank", deleted)
+      case Some(sql) => customQuery(config, sql, input, inputs, projected, active, prefix + "count", deleted)
+      case None => rankedQuery(config, input, inputs, active, prefix + "rank", deleted)
     }
     val merge = config.merge.sql match {
       case Some(sql) => sql.replace("{{sink}}", sink).replace("{{batch}}", output)
+      case None if config.isDelta => DeltaChanges.merge(config.merge.primaryKeys, projected, sink, output)
       case None => MergeSql.generate(config, projected, sink, output, active, mapping.sameName)
     }
     BatchSql(s"CREATE TEMPORARY VIEW $output AS\n$query", merge)
@@ -86,7 +88,7 @@ object BatchSql {
   private def rankedQuery(config: Config, input: String, columns: Seq[String], active: String, rank: String,
                           deleted: Option[String]): String = {
     val keys = config.merge.primaryKeys.map(quote).mkString(", ")
-    val sort = config.orderBy.map(name => s"${quote(name)} DESC NULLS LAST").mkString(", ")
+    val sort = if (config.isDelta) DeltaChanges.order else config.orderBy.map(name => s"${quote(name)} DESC NULLS LAST").mkString(", ")
     val window = s"PARTITION BY $keys ORDER BY $sort"
     val payload = deleted.map { predicate =>
       s""",
