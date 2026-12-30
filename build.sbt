@@ -1,8 +1,6 @@
 lazy val streamingUpsert = project.in(file("apache-spark/streaming-upsert"))
+lazy val microbatchUpsert = project.in(file("duckdb/microbatch-upsert"))
 
 lazy val root = project.in(file("."))
-  .aggregate(streamingUpsert)
-  .settings(
-    publish / skip := true,
-    Compile / packageBin := (streamingUpsert / Compile / packageBin).value
-  )
+  .aggregate(streamingUpsert, microbatchUpsert)
+  .settings(publish / skip := true)

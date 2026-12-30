@@ -4,9 +4,16 @@ Apply appended Iceberg events to a current-state Iceberg table with Spark Struct
 Each micro-batch can select a winner per key before executing one `MERGE INTO`.
 The Spark backend uses Scala 2.13, Spark 4.1.4 and Iceberg 1.12.0.
 
-- [apache-spark/streaming-upsert](apache-spark/streaming-upsert/) contains the Spark job, examples and tests.
-- [duckdb/streaming-upsert](duckdb/streaming-upsert/) holds the experimental DuckDB scaffold.
-- [shared](shared/) contains the YAML configuration model and parser.
+Spark and DuckDB are independent sbt subprojects. Each builds its own JAR and
+includes the [shared YAML configuration model and parser](shared/).
+
+| Subproject | Directory | Entry point |
+| --- | --- | --- |
+| `streamingUpsert` | [apache-spark/streaming-upsert](apache-spark/streaming-upsert/) | `openlakeupsert.Main` |
+| `microbatchUpsert` | [duckdb/microbatch-upsert](duckdb/microbatch-upsert/) | `openlakeupsert.DuckDbUpsert` |
+
+The DuckDB scaffold accepts `engine: duckdb`, validates the configuration and exits
+with an experimental backend message. Micro-batch execution is pending.
 
 ## Example
 
@@ -54,12 +61,23 @@ The reader skips Iceberg overwrite and delete snapshots by default. Physical cha
 the upstream table produce no sink action. Set either skip option in `source.options`
 to `false` to fail on that snapshot type. See [Iceberg streaming reads](https://iceberg.apache.org/docs/latest/spark-structured-streaming/).
 
-## Build and run
+## Build the subprojects
 
-Use JDK 17 or 21, sbt and a Spark 4.1.4 distribution built for Scala 2.13.
-The tests start local Spark with temporary Iceberg tables.
-Run `sbt test package` from the repository root or the Spark module. The following
-commands use the module directory so the JAR and example paths resolve together.
+With JDK 17 or 21 and sbt, run `sbt test package` from the repository root to build
+both projects. To select one project from the root, use its sbt ID.
+
+```sh
+sbt streamingUpsert/test streamingUpsert/package
+sbt microbatchUpsert/package
+```
+
+Each directory also has its own `build.sbt`. Run `sbt package` there to build just
+that project's JAR under `target/scala-2.13/`.
+
+## Run Spark
+
+Use a Spark 4.1.4 distribution built for Scala 2.13. The tests start local Spark
+with temporary Iceberg tables. Run these commands from the repository root.
 
 ```sh
 cd apache-spark/streaming-upsert

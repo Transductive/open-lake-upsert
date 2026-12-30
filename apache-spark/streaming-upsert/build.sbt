@@ -6,14 +6,8 @@ val sparkVersion = "4.1.4"
 val icebergVersion = "1.12.0"
 val jacksonVersion = "2.21.2"
 
-// Keep the shared YAML contract and the experimental engine entry point in the job JAR.
-Compile / unmanagedSourceDirectories ++= {
-  val repo = baseDirectory.value.getParentFile.getParentFile
-  Seq(
-    repo / "shared" / "src" / "main" / "scala",
-    repo / "duckdb" / "streaming-upsert" / "src" / "main" / "scala"
-  )
-}
+Compile / unmanagedSourceDirectories +=
+  baseDirectory.value.getParentFile.getParentFile / "shared" / "src" / "main" / "scala"
 
 libraryDependencies ++= Seq(
   "org.apache.spark" %% "spark-sql" % sparkVersion % Provided,
