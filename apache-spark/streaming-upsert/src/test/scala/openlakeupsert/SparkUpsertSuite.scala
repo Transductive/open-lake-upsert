@@ -4,11 +4,26 @@ import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import org.apache.iceberg.TableUtil
 import org.apache.iceberg.spark.Spark3Util
-import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.iceberg.types.Types
+import org.apache.logging.log4j.LogManager
+import org.apache.logging.log4j.core.{LogEvent, Logger}
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
+import org.apache.spark.sql.{Row, SparkSession, SparkSessionExtensions, SparkSessionExtensionsProvider}
 import org.apache.spark.sql.catalyst.plans.logical.CreateTable
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.util.QueryExecutionListener
 import scala.concurrent.duration._
+
+object TestSessionExtension {
+  val calls = new java.util.concurrent.atomic.AtomicInteger
+}
+
+class TestSessionExtension extends SparkSessionExtensionsProvider {
+  override def apply(extensions: SparkSessionExtensions): Unit = {
+    TestSessionExtension.calls.incrementAndGet()
+  }
+}
 
 class SparkUpsertSuite extends munit.FunSuite {
   override val munitTimeout: Duration = 2.minutes
@@ -22,6 +37,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark = Map(
       "spark.master" -> "local[2]",
       "spark.ui.enabled" -> "false",
+      "spark.sql.extensions" -> classOf[TestSessionExtension].getName,
       "spark.sql.shuffle.partitions" -> "2",
       "spark.sql.catalog.lake" -> "org.apache.iceberg.spark.SparkCatalog",
       "spark.sql.catalog.lake.type" -> "hadoop",
@@ -41,6 +57,14 @@ class SparkUpsertSuite extends munit.FunSuite {
                  |) USING iceberg""".stripMargin)
   }
   override def afterAll(): Unit = spark.stop()
+
+  test("preserve submitted and YAML extensions in order and load Iceberg once") {
+    val iceberg = "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions"
+    assertEquals(Main.extensions(Some("x.A, x.B"), Some(s"x.B, x.C, $iceberg, ")), s"x.A,x.B,x.C,$iceberg")
+    assertEquals(Main.extensions(None, None), iceberg)
+    assertEquals(spark.conf.get("spark.sql.extensions"), s"${classOf[TestSessionExtension].getName},$iceberg")
+    assertEquals(TestSessionExtension.calls.get(), 1)
+  }
 
   test("previewed dedupe and merge SQL run verbatim with quoted names and marker values") {
     val session = spark
@@ -287,6 +311,99 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.sql(s"INSERT INTO $events VALUES (7, 1, named_struct('name', 'Alice', 'balance', 12.50))")
     drain(job)
     assertEquals(spark.table(target).selectExpr("payload.name").collect().toList, List(Row("Alice")))
+  }
+
+  test("reject timestamp reinterpretation before CREATE, ADD COLUMNS or advancing the checkpoint") {
+    val events = "lake.raw.timestamp_events"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("timestamps")
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq")), sink = Sink(evolveSchema = true))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    drain(job)
+    val binding = progress.resolve("_open_lake_upsert_source.json")
+    val original = Files.readString(binding)
+    val setting = "spark.sql.timestampType"
+    val default = spark.conf.get(setting)
+    def reject(c: Config, session: SparkSession = spark): Unit = {
+      val error = intercept[IllegalArgumentException](SparkUpsert.start(session, c))
+      Seq("event_time", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ").foreach { part =>
+        assert(error.getMessage.contains(part), error.getMessage)
+      }
+    }
+    try {
+      spark.conf.set(setting, "TIMESTAMP_LTZ")
+      spark.sql(s"ALTER TABLE $events ADD COLUMN event_time TIMESTAMP_LTZ")
+      spark.sql(s"INSERT INTO $events VALUES (1, 2, CAST('2026-05-05T14:00:00Z' AS TIMESTAMP_LTZ))")
+      val other = spark.newSession()
+      other.conf.set(setting, "TIMESTAMP_NTZ")
+      val active = SparkSession.getActiveSession
+      reject(job, other)
+      assertEquals(SparkSession.getActiveSession, active)
+      spark.conf.set(setting, "TIMESTAMP_NTZ")
+      reject(job)
+      spark.catalog.refreshTable(target)
+      assertEquals(spark.table(target).columns.toList, List("id", "seq"))
+      assertEquals(Files.readString(binding), original)
+      val fresh = "lake.raw.timestamp_fresh"
+      val freshProgress = dir.resolve("timestamps_fresh")
+      val create = job.copy(sink = Sink(Some(fresh)), stream = Stream(freshProgress.toString, "availableNow"))
+      reject(create)
+      reject(create.copy(sink = Sink(Some(fresh),
+        Some("CREATE TABLE {{sink}} (id INT, seq BIGINT) USING iceberg"), evolveSchema = true)))
+      assert(!spark.catalog.tableExists(fresh) && !Files.exists(freshProgress))
+      drain(create.copy(sink = Sink(Some(fresh),
+        Some("CREATE TABLE {{sink}} (id INT, seq BIGINT, event_time TIMESTAMP_LTZ) USING iceberg"))))
+      spark.conf.set(setting, "TIMESTAMP_LTZ")
+      drain(job)
+      Seq(fresh, target).foreach { table =>
+        assertEquals(spark.table(table).select("event_time").head().getTimestamp(0).toInstant,
+          java.time.Instant.parse("2026-05-05T14:00:00Z"))
+      }
+    } finally spark.conf.set(setting, default)
+  }
+
+  test("automatic creation and evolution warn only for lossy Iceberg fields being written") {
+    val events = "lake.raw.native_types"
+    val job = config.copy(source = Source(events), stream = Stream(dir.resolve("native_types").toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq")), sink = Sink(evolveSchema = true))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    val sourceTable = Spark3Util.loadIcebergTable(spark, events)
+    sourceTable.updateSchema()
+      .addColumn("external_id", Types.UUIDType.get())
+      .addColumn("codes", Types.ListType.ofRequired(10, Types.StringType.get()))
+      .commit()
+    val logger = LogManager.getLogger(SinkSchema.getClass).asInstanceOf[Logger]
+    val messages = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val appender = new AbstractAppender("conversion-test", null, null, true, Property.EMPTY_ARRAY) {
+      override def append(event: LogEvent): Unit = {
+        messages.add(event.getMessage.getFormattedMessage)
+      }
+    }
+    appender.start()
+    logger.addAppender(appender)
+    try {
+      drain(job)
+      assert(messages.toString.contains("external_id changes from uuid to string"), messages.toString)
+      assert(messages.toString.contains("codes.element changes from required to optional"), messages.toString)
+      messages.clear()
+      sourceTable.updateSchema()
+        .addColumn("tag", Types.FixedType.ofLength(8))
+        .addColumn("labels", Types.MapType.ofRequired(11, 12, Types.StringType.get(), Types.StringType.get()))
+        .commit()
+      drain(job)
+      assert(messages.toString.contains("tag changes from fixed[8] to binary"), messages.toString)
+      assert(messages.toString.contains("labels.value changes from required to optional"), messages.toString)
+      assert(!messages.toString.contains("external_id"))
+      messages.clear()
+      drain(job)
+      assert(messages.isEmpty, messages.toString)
+    } finally {
+      logger.removeAppender(appender)
+      appender.stop()
+    }
   }
 
   test("schema-copy layout is creation-only and independent of source partitioning") {
@@ -750,7 +867,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(replaced.getMessage.contains("region") && replaced.getMessage.contains("field ID"), replaced.getMessage)
   }
 
-  test("committed progress resets a one-restart budget between two source additions") {
+  test("committed progress resets a one-restart budget even after idle triggers evict the report") {
     val events = "lake.raw.live_events"
     val target = events + "_streaming_upsert"
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
@@ -759,7 +876,10 @@ class SparkUpsertSuite extends munit.FunSuite {
       sink = Sink(evolveSchema = true),
       stream = Stream(dir.resolve("live").toString, "500 milliseconds", maxRestarts = 1))
 
-    val worker = new FutureTask[Unit](() => SparkUpsert.run(spark, job))
+    val runner = spark.newSession()
+    runner.conf.set("spark.sql.streaming.numRecentProgressUpdates", "2")
+    runner.conf.set("spark.sql.streaming.noDataProgressEventInterval", "100ms")
+    val worker = new FutureTask[Unit](() => SparkUpsert.run(runner, job))
     val thread = new Thread(worker, "stream-test")
     thread.setDaemon(true)
     thread.start()
@@ -784,12 +904,22 @@ class SparkUpsertSuite extends munit.FunSuite {
       spark.sql(s"ALTER TABLE $events ADD COLUMN region STRING")
       spark.sql(s"INSERT INTO $events VALUES (1, 2, 'west')")
       awaitState(Row(1, 2L, "west"))
+      def onlyIdleReports: Boolean = runner.streams.active.exists { q =>
+        val reports = q.recentProgress
+        reports.nonEmpty && reports.forall(p => p.batchId >= 2 && !p.durationMs.containsKey("addBatch"))
+      }
+      val deadline = 20.seconds.fromNow
+      while (!onlyIdleReports && deadline.hasTimeLeft()) {
+        if (worker.isDone) worker.get()
+        Thread.sleep(100)
+      }
+      assert(onlyIdleReports)
       spark.sql(s"ALTER TABLE $events ADD COLUMNS (`post code` STRING, country STRING)")
       spark.sql(s"INSERT INTO $events VALUES (1, 3, 'west', '97035', 'US')")
       awaitState(Row(1, 3L, "west", "97035", "US"))
       assertEquals(Files.readString(checkpoint), original)
     } finally {
-      spark.streams.active.foreach(_.stop())
+      runner.streams.active.foreach(_.stop())
       worker.get(15, TimeUnit.SECONDS)
     }
   }

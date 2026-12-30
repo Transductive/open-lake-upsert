@@ -16,9 +16,14 @@ object SparkUpsert {
   )
 
   def run(spark: SparkSession, config: Config): Unit =
-    PipelineRunner.run(config.stream.maxRestarts)(start(spark, config))
+    PipelineRunner.run(config.stream.maxRestarts)(progress => start(spark, config, progress))
 
-  def start(spark: SparkSession, config: Config): StreamingQuery = {
+  def start(spark: SparkSession, config: Config): StreamingQuery =
+    start(spark, config, new PipelineRunner.RunProgress)
+
+  // The parser consults the thread's active SQLConf. Scope it to the same session
+  // that will execute the generated DDL, including when callers use newSession().
+  private def start(spark: SparkSession, config: Config, progress: PipelineRunner.RunProgress): StreamingQuery = spark.withActive {
     config.validate()
     val mapping = SqlValidation.validate(spark, config)
     val source = IcebergTables.resolve(spark, config.source.table)
@@ -43,13 +48,15 @@ object SparkUpsert {
       .trigger(trigger)
       .option("checkpointLocation", config.stream.checkpoint)
       .foreachBatch { (batch: DataFrame, batchId: Long) =>
-        // The stream projection is fixed at analysis time. Never checkpoint a stale projection.
-        val current = IcebergTables.refresh(batch.sparkSession, source)
-        require(sourceId == current.uuid, s"Source ${source.sql} was replaced during streaming")
-        validateProjection(sourceSchema, current.icebergSchema, config.sink.evolveSchema)
-        writer.upsert(batch, batchId, () =>
-          IcebergTables.checkSink(batch.sparkSession, sink, sourceId, sinkId,
-            config.stream.dropCheckpointWhenSinkRecreated))
+        progress.batch(batchId) {
+          // The stream projection is fixed at analysis time. Never checkpoint a stale projection.
+          val current = IcebergTables.refresh(batch.sparkSession, source)
+          require(sourceId == current.uuid, s"Source ${source.sql} was replaced during streaming")
+          validateProjection(sourceSchema, current.icebergSchema, config.sink.evolveSchema)
+          writer.upsert(batch, batchId, () =>
+            IcebergTables.checkSink(batch.sparkSession, sink, sourceId, sinkId,
+              config.stream.dropCheckpointWhenSinkRecreated))
+        }
       }
       .start()
   }

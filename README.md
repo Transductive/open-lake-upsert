@@ -46,6 +46,22 @@ batch, go through the same upsert logic. Existing sinks skip creation.
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
+### Type checks for generated DDL
+
+Before creating a sink or adding columns, the job compares the intended Spark
+types with the types Spark parses from the generated SQL. A mismatch stops
+startup before sink DDL or checkpoint changes. For example, if
+`spark.sql.timestampType=TIMESTAMP_NTZ` makes Spark interpret a generated
+`TIMESTAMP` as a local time without a zone, a projected `TIMESTAMP_LTZ` fails
+validation. Use a compatible session setting or declare the correct type
+explicitly in the sink.
+
+Some Iceberg constraints are already lost when converting through Spark types.
+For newly generated columns, the driver warns about conversions such as
+`uuid` to `string`, `fixed[8]` to `binary`, or a required list element becoming
+optional. Each warning identifies the sink and field path. These warnings
+compare matching source and destination names and allow the job to continue.
+
 ### Configure a new Iceberg sink
 
 ```yaml
@@ -330,6 +346,10 @@ it in cluster mode. `${NAME}` expands inside YAML values using the driver's envi
 Supply catalog, authentication and filesystem settings through the `spark` map or
 Spark submit configuration. For S3 checkpoints, use a cluster with the S3A connector.
 
+When creating the Spark session, the CLI keeps `spark.sql.extensions` from
+spark-submit, then adds extensions from YAML in order. It keeps the first
+occurrence of each class and appends the Iceberg extension if missing.
+
 ## Automatic restarts
 
 ```yaml
@@ -353,11 +373,17 @@ The other retryable condition is `RetryableCondition.SinkChanged`. It requires
 [checkpoint archival and replay](#recovering-a-missing-or-replaced-sink).
 
 `stream.maxRestarts` defaults to 3 retries after the initial start. Zero disables
-automatic restarts. A completed micro-batch restores the full budget. Idle
-triggers and simply starting a query do not reset it. Exhaustion propagates
-the original Spark failure. Startup failures, incompatible changes and other
-query errors stop immediately. `SparkUpsert.start` still starts one query for
-callers that manage its lifecycle themselves.
+automatic restarts. A committed micro-batch restores the full budget. Spark
+commits offsets after `foreachBatch` returns, so the runner confirms progress
+when a higher batch ID starts in the same run. Idle triggers cannot erase that
+progress. Replaying the same batch ID or opening a query cannot reset the budget.
+Exhaustion propagates the original Spark failure. Startup failures, incompatible
+changes and other query errors stop immediately. `SparkUpsert.start` starts one
+query for callers that manage its lifecycle themselves.
+
+Spark may replay a batch if the driver stops after the MERGE and before the
+checkpoint commit. The generated MERGE skips equal versions on replay. Custom
+MERGEs must handle their own replays.
 
 ## Pipeline settings
 

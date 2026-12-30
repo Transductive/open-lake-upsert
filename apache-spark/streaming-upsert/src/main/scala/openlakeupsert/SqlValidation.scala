@@ -8,12 +8,12 @@ import org.apache.spark.sql.catalyst.analysis.{MultiAlias, Star, UnresolvedAlias
 import org.apache.spark.sql.catalyst.expressions.{Alias, NamedExpression}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, InsertAction, InsertStarAction, Project, SetOperation, Union, UpdateAction, UpdateStarAction}
-import org.apache.spark.sql.catalyst.plans.logical.{CreateTable, LogicalPlan, MergeIntoTable, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LogicalPlan, MergeIntoTable, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.catalyst.plans.logical.{SetWriteDistributionAndOrdering, SortOrderParserUtil}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.connector.catalog.{SupportsRowLevelOperations, TableCapability}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperation, RowLevelOperationBuilder, RowLevelOperationInfo}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import scala.util.control.NonFatal
 
@@ -53,6 +53,14 @@ private[openlakeupsert] object SqlValidation {
       case _ => throw new IllegalArgumentException(s"Expected CREATE TABLE ${sink.sql} (...) USING iceberg")
     }
   }
+
+  // Parse the actual ALTER even for a proposed CREATE whose table does not exist yet.
+  def addedSchema(spark: SparkSession, sql: String): StructType =
+    spark.sessionState.sqlParser.parsePlan(sql) match {
+      case add: AddColumns if add.columnsToAdd.forall(_.path.isEmpty) =>
+        StructType(add.columnsToAdd.map(c => StructField(c.colName, c.dataType, c.nullable)))
+      case _ => throw new IllegalArgumentException("Expected ALTER TABLE ... ADD COLUMNS for top-level fields")
+    }
 
   def analyzeSort(spark: SparkSession, sql: String, schema: StructType): Unit = {
     spark.sessionState.sqlParser.parsePlan(sql) match {

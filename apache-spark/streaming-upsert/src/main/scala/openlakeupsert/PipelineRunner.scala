@@ -22,21 +22,35 @@ private[openlakeupsert] object RetryableCondition {
 private[openlakeupsert] object PipelineRunner {
   private val log = LoggerFactory.getLogger(getClass)
 
-  def run(maxRestarts: Int)(start: => StreamingQuery): Unit = {
+  def run(maxRestarts: Int)(start: RunProgress => StreamingQuery): Unit = {
     val budget = new RestartBudget(maxRestarts)
     var finished = false
     while (!finished) {
-      val query = start
+      val progress = new RunProgress
+      val query = start(progress)
       try {
         query.awaitTermination()
         finished = true
       } catch {
         case failure: StreamingQueryException =>
-          // Spark emits progress after a completed trigger. Idle triggers have no addBatch.
-          val progressed = query.recentProgress.exists(_.durationMs.containsKey("addBatch"))
-          val attempt = budget.next(failure, progressed)
+          val attempt = budget.next(failure, progress.hasCommittedBatch)
           log.warn(s"Restarting stream ${query.id} ($attempt/$maxRestarts)", failure)
       }
+    }
+  }
+
+  // foreachBatch returns before Spark commits offsets. A later batch ID in the
+  // same query confirms the earlier commit, even after a long idle interval.
+  final class RunProgress extends Serializable {
+    private var completed: Option[Long] = None
+    @volatile private var committed = false
+
+    def hasCommittedBatch: Boolean = committed
+
+    def batch(id: Long)(write: => Unit): Unit = {
+      if (completed.exists(_ < id)) committed = true
+      write
+      completed = Some(id)
     }
   }
 

@@ -6,7 +6,7 @@ import org.apache.iceberg.spark.Spark3Util
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableInfo}
-import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructType, TimestampNTZType, TimestampType}
 import org.slf4j.LoggerFactory
 
 import scala.jdk.CollectionConverters._
@@ -109,7 +109,7 @@ private[openlakeupsert] object IcebergTables {
     val sameName = spark.sessionState.conf.resolver
     val evolvable = projected.filter(field => written.forall(_.exists(sameName(_, field.name))))
 
-    def validateTarget(existing: StructType, preview: Boolean): Seq[StructField] = {
+    def validateTarget(existing: StructType, preview: Boolean): Option[String] = {
       val missingKeys = merge.primaryKeys.filterNot(existing.fieldNames.contains)
       require(missingKeys.isEmpty, s"Missing primary key columns in ${sink.sql}: ${missingKeys.mkString(", ")}")
       val required = if (merge.sql.isDefined) merge.primaryKeys else projected.fieldNames.toSeq
@@ -123,9 +123,20 @@ private[openlakeupsert] object IcebergTables {
         s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
       val additions = if (!config.sink.evolveSchema) Seq.empty else
         evolvable.filterNot(field => existing.fieldNames.exists(sameName(_, field.name))).map(_.copy(nullable = true)).toSeq
-      val proposed = Option.when(preview || additions.nonEmpty)(StructType(existing.toSeq ++ additions))
+      val alter = Option.when(additions.nonEmpty) {
+        val fields = StructType(additions)
+        val sql = s"ALTER TABLE ${sink.sql} ADD COLUMNS (${fields.toDDL})"
+        val parsed = SqlValidation.addedSchema(spark, sql)
+        SinkSchema.validateTypes(sink, fields, parsed)
+        if (!preview) SinkSchema.warnConversions(sink, initial.icebergSchema, parsed)
+        sql -> parsed
+      }
+      val proposed = alter match {
+        case Some((_, parsed)) => Some(StructType(existing.toSeq ++ parsed))
+        case None => Option.when(preview)(existing)
+      }
       SqlValidation.checking(s"dedupe / MERGE for ${sink.sql}")(verify(proposed))
-      additions
+      alter.map(_._1)
     }
 
     val target = lookupSink(spark, sink, initial.uuid).getOrElse {
@@ -138,17 +149,24 @@ private[openlakeupsert] object IcebergTables {
           SqlValidation.renderCreate(spark, ddl, source, sink)
         case None => autoCreateSql(sink, projected, options)
       }
-      createWithSpark(spark, options, sql, sink, initial.uuid, checkpoint, schema => validateTarget(schema, preview = true))
+      createWithSpark(spark, options, sql, sink, initial.uuid, checkpoint, schema => {
+        if (options.createSql.isEmpty) {
+          SinkSchema.validateTypes(sink, projected, schema)
+          SinkSchema.warnConversions(sink, initial.icebergSchema, schema)
+        }
+        validateTarget(schema, preview = true)
+        ()
+      })
       // A concurrent creator may have published a different table.
       lookupSink(spark, sink, initial.uuid).getOrElse(
         throw new IllegalStateException(s"Sink ${sink.sql} is missing after CREATE TABLE"))
     }
 
-    val additions = validateTarget(target.schema, preview = false)
+    val alter = validateTarget(target.schema, preview = false)
     checkpoint.bind(sink.sql, target.uuid)
-    if (additions.nonEmpty) {
+    alter.foreach { sql =>
       checkSink(spark, sink, initial.uuid, target.uuid, recover = false)
-      spark.sql(s"ALTER TABLE ${sink.sql} ADD COLUMNS (${StructType(additions).toDDL})")
+      spark.sql(sql)
       spark.catalog.refreshTable(sink.sql)
       SqlValidation.checking(s"dedupe / MERGE for ${sink.sql}")(verify(None))
     }

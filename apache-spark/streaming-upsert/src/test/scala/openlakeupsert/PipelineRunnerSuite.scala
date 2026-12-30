@@ -40,6 +40,22 @@ class PipelineRunnerSuite extends munit.FunSuite {
     assert(intercept[RuntimeException](new PipelineRunner.RestartBudget(0).next(last, progressed = true)) eq last)
   }
 
+  test("a later batch confirms a commit only within its own run") {
+    val progress = new PipelineRunner.RunProgress
+    intercept[IllegalStateException](progress.batch(7L)(throw new IllegalStateException("write failed")))
+    progress.batch(8L)(())
+    assert(!progress.hasCommittedBatch)
+    progress.batch(8L)(())
+    assert(!progress.hasCommittedBatch)
+    intercept[RetryableCondition.SinkChanged] {
+      progress.batch(9L)(throw new RetryableCondition.SinkChanged("replaced"))
+    }
+    assert(progress.hasCommittedBatch)
+    val restarted = new PipelineRunner.RunProgress
+    restarted.batch(9L)(())
+    assert(!restarted.hasCommittedBatch)
+  }
+
   test("progress resets the budget and an unrelated error always stops the stream") {
     val budget = new PipelineRunner.RestartBudget(1)
     assertEquals(budget.next(retryable(), progressed = false), 1)
