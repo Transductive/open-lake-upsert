@@ -37,6 +37,40 @@ The new table starts empty and unpartitioned. The stream populates it from appen
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
+### Inspect the SQL for a batch
+
+The Spark driver logs both SQL statements at `INFO` under `openlakeupsert.sql`.
+Each entry includes the batch ID and sink. In `foreachBatch`, Spark registers
+the incoming rows as a temporary view, then executes the logged SQL in order.
+
+1. `CREATE TEMPORARY VIEW deduped_batch_… AS …` defines the validation and
+   deduplication query. The soft-delete window computes the latest active row
+   before the outer query selects the winner.
+2. `MERGE INTO … USING deduped_batch_…` applies the result to Iceberg.
+
+The views are local to the Spark session and cleaned up after each batch.
+To enable just this logger in a driver with a higher log threshold, add these
+lines to its `log4j2.properties`.
+
+```properties
+logger.upsertSql.name = openlakeupsert.sql
+logger.upsertSql.level = info
+```
+
+To preview the statements without starting a stream or writing to Iceberg,
+call the same generator with a loaded config, source column names and sink identifier.
+The preview defaults to the view names `raw_batch` and `deduped_batch`.
+
+```scala
+val sql = openlakeupsert.BatchSql.generate(
+  config,
+  Seq("customer_id", "name", "event_time", "event_seq", "is_deleted"),
+  "lake.raw.customers_streaming_upsert"
+)
+println(sql.dedupe)
+println(sql.merge)
+```
+
 ### Recovering a missing or replaced sink
 
 Spark checkpoints track source progress. Reusing old offsets with an empty table would

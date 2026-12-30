@@ -34,6 +34,32 @@ class SparkUpsertSuite extends munit.FunSuite {
   }
   override def afterAll(): Unit = spark.stop()
 
+  test("previewed dedupe and merge SQL run verbatim with quoted names and marker values") {
+    val session = spark
+    import session.implicits._
+    val target = "lake.raw.preview"
+    val rows = Seq((7, 1, "Alice", "I"), (7, 2, "sparse", "D'EL"))
+      .toDF("customer id", "seq", "__olu_rank", "operation")
+    val job = config.copy(merge = Merge(Seq("customer id"), Seq("seq"),
+      Some(SoftDelete("operation", Seq("D'EL")))))
+    val statements = BatchSql.generate(job, rows.columns.toSeq, target)
+    assert(statements.dedupe.contains("ROW_NUMBER() OVER event_order"))
+    assert(statements.dedupe.contains("FIRST_VALUE("))
+    assert(statements.merge.contains("USING `deduped_batch` AS s"))
+    assert(!spark.catalog.tableExists("deduped_batch"))
+    spark.sql(s"CREATE TABLE $target (`customer id` INT, seq INT, __olu_rank STRING, operation STRING) USING iceberg")
+    rows.createTempView("raw_batch")
+    try {
+      spark.sql(statements.dedupe)
+      assertEquals(spark.sql("SELECT __olu_rank FROM deduped_batch").head().getString(0), "sparse")
+      spark.sql(statements.merge)
+      assertEquals(spark.table(target).collect().toList, List(Row(7, 2, "Alice", "D'EL")))
+    } finally {
+      spark.catalog.dropTempView("deduped_batch")
+      spark.catalog.dropTempView("raw_batch")
+    }
+  }
+
   private def drain(job: Config): Unit = {
     val query = SparkUpsert.start(spark, job)
     try assert(query.awaitTermination(90000L))
@@ -131,11 +157,12 @@ class SparkUpsertSuite extends munit.FunSuite {
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
     def rejected(c: Config, values: String, reason: String): Unit = {
       val rows = spark.sql(s"SELECT * FROM VALUES $values AS src(id, seq, deleted)")
-      var cause: Throwable = intercept[Exception](SparkUpsert.upsert(rows, c, target))
+      var cause: Throwable = intercept[Exception](SparkUpsert.upsert(rows, c, target, batchId = 0L))
       while (cause.getCause != null) cause = cause.getCause
       assert(cause.getMessage.contains(reason), cause.toString)
       spark.catalog.refreshTable(target)
       assertEquals(spark.table(target).count(), 0L)
+      assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
     }
     rejected(job, "(1, CAST(NULL AS INT), true)", "Null soft-delete sequence")
     rejected(job, "(1, 1, false), (1, 1, true)", "Duplicate soft-delete version")
