@@ -3,6 +3,7 @@ version := "0.1.0-SNAPSHOT"
 scalaVersion := "2.13.17"
 
 val sparkVersion = "4.1.4"
+val icebergSparkRuntime = "iceberg-spark-runtime-" + sparkVersion.split('.').take(2).mkString(".")
 val icebergVersion = "1.12.0"
 val jacksonVersion = "2.21.2"
 
@@ -37,11 +38,28 @@ Compile / packageBin / mappings += (lakecursorSource.value / "LICENSE") -> "META
 
 libraryDependencies ++= Seq(
   "org.apache.spark" %% "spark-sql" % sparkVersion % Provided,
-  "org.apache.iceberg" %% "iceberg-spark-runtime-4.1" % icebergVersion % Provided,
+  "org.apache.iceberg" %% icebergSparkRuntime % icebergVersion % Provided,
   "com.fasterxml.jackson.module" %% "jackson-module-scala" % jacksonVersion % Provided,
   "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
   "org.scalameta" %% "munit" % "1.2.0" % Test
 )
+
+// Let the container build verify the actual runtime JARs against the compile-time versions.
+val stageBasis = taskKey[File]("Stage the application and its expected Basis runtime")
+stageBasis := {
+  val stage = target.value / "basis"
+  val binary = scalaBinaryVersion.value
+  IO.copyFile((Compile / packageBin).value, stage / "open-lake-upsert.jar")
+  IO.writeLines(stage / "required-jars", Seq(
+    s"spark-sql_$binary-$sparkVersion.jar",
+    s"scala-library-${scalaVersion.value}.jar",
+    s"jackson-module-scala_$binary-$jacksonVersion.jar",
+    s"jackson-dataformat-yaml-$jacksonVersion.jar",
+    s"${icebergSparkRuntime}_$binary-$icebergVersion.jar",
+    s"iceberg-aws-bundle-$icebergVersion.jar"
+  ))
+  stage
+}
 
 Test / fork := true
 Test / parallelExecution := false

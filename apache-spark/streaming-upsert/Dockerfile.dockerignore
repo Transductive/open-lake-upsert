@@ -1,0 +1,5 @@
+**
+!apache-spark/streaming-upsert/project/build.properties
+!apache-spark/streaming-upsert/build.sbt
+!apache-spark/streaming-upsert/src/main/scala/**/*.scala
+!shared/src/main/scala/**/*.scala

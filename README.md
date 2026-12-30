@@ -3,6 +3,7 @@
 Apply appended Iceberg events to a current-state Iceberg table with Spark Structured Streaming.
 Each micro-batch selects one winner per key before executing a single `MERGE INTO`.
 The Spark backend uses Scala 2.13, Spark 4.1.4 and Iceberg 1.12.0.
+You can [run it on Basis](#run-spark-on-basis) with Docker alone.
 
 Spark and DuckDB are independent sbt subprojects. Each builds its own JAR and
 includes the [shared YAML configuration model and parser](shared/).
@@ -417,6 +418,69 @@ resuming the same checkpoint skips batches that already committed.
 The reader skips Iceberg overwrite and delete snapshots by default. Physical changes to
 the upstream table produce no sink action. Set either skip option in `source.options`
 to `false` to fail on that snapshot type. See [Iceberg streaming reads](https://iceberg.apache.org/docs/latest/spark-structured-streaming/).
+
+## Run Spark on Basis
+
+Build the [Spark application image](apache-spark/streaming-upsert/Dockerfile)
+from the repository root with Docker BuildKit. The builder runs sbt. The
+runtime uses `ghcr.io/transductive/basis/spark-jvm-python3:4.1.4` with its
+original entrypoint and non-root user `9999:9999`.
+
+```sh
+docker build --pull -f apache-spark/streaming-upsert/Dockerfile -t open-lake-upsert:4.1.4 .
+```
+
+The version tag follows Basis rebuilds for this Spark release. To select an
+immutable digest or a local Basis build, pass `--build-arg BASIS_IMAGE=...`.
+For a local tag, omit `--pull`. The build checks Spark, Scala, Jackson and
+Iceberg JAR names against the versions in [build.sbt](apache-spark/streaming-upsert/build.sbt).
+It includes the application, Lakecursor, the Iceberg Spark runtime and the
+Iceberg AWS bundle. Startup needs no package downloads.
+
+### Run a pipeline
+
+Set `ICEBERG_REST_URI` and `ICEBERG_WAREHOUSE` for a catalog reachable from
+the container. The source table in the [REST example](apache-spark/streaming-upsert/examples/rest.yaml)
+must already exist. Mount your YAML read-only at `/config/pipeline.yaml`.
+The default command runs `openlakeupsert.Main` on `local[2]` with Java 17.
+
+```sh
+docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+  --mount "type=bind,src=${PWD}/apache-spark/streaming-upsert/examples/rest.yaml,dst=/config/pipeline.yaml,readonly" \
+  --mount type=volume,src=customer-upsert-state,dst=/opt/spark/work \
+  -e ICEBERG_REST_URI -e ICEBERG_WAREHOUSE \
+  -e CHECKPOINT_LOCATION=file:///opt/spark/work/checkpoint \
+  open-lake-upsert:4.1.4
+```
+
+Use a dedicated volume per local pipeline and reuse it on restart. For
+[Glue](apache-spark/streaming-upsert/examples/glue.yaml), mount `glue.yaml`,
+set the AWS region and supply credentials through the AWS SDK provider chain.
+The AWS bundle provides Glue and Iceberg S3FileIO. Spark checkpoints on
+`s3a://` require a separate Hadoop S3A connector compatible with the cluster.
+
+Set `-e JAVA_VERSION=21` for Java 21. For cluster submission, override the
+default command with `spark-submit`, your master and deployment options,
+then `--class openlakeupsert.Main /opt/spark/open-lake-upsert.jar /config/pipeline.yaml`.
+Use the same image and Java version on workers, mount the YAML on the driver
+and use shared checkpoint storage. The image sets `JAVA_TOOL_OPTIONS` to load
+Zstandard and Snappy from `/opt/spark/native` so `/tmp` can stay `noexec`.
+Preserve those two properties if you override this variable.
+
+### Offline smoke test
+
+The [smoke test](apache-spark/streaming-upsert/tests/basis-smoke.sh) creates
+a disposable Iceberg source, runs two bounded jobs against one checkpoint
+and verifies that the soft delete preserves Alicia at sequence 3. It needs
+no external catalog or credentials. Repeat with `JAVA_VERSION=21` to test both JREs.
+
+```sh
+docker run --rm --network none --hostname localhost --read-only \
+  --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+  --mount "type=bind,src=${PWD}/apache-spark/streaming-upsert/tests,dst=/tests,readonly" \
+  -e JAVA_VERSION=17 open-lake-upsert:4.1.4 bash /tests/basis-smoke.sh
+```
 
 ## Build the subprojects
 

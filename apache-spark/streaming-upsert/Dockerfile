@@ -1,0 +1,47 @@
+# Build from the repository root. Override with a local Basis tag or an immutable GHCR digest.
+ARG BASIS_IMAGE=ghcr.io/transductive/basis/spark-jvm-python3:4.1.4
+FROM maven:3.9.16-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584 AS build
+ADD --checksum=sha256:f01b20d7dd6f74bba381a069aebf9f953fe918d6e38fb21b439169e8c0ec6f49 \
+    https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/1.13.2/sbt-launch-1.13.2.jar /tmp/sbt.jar
+WORKDIR /src/apache-spark/streaming-upsert
+COPY apache-spark/streaming-upsert/project/build.properties project/
+COPY apache-spark/streaming-upsert/build.sbt ./
+COPY shared/src/main/scala /src/shared/src/main/scala
+COPY apache-spark/streaming-upsert/src/main/scala src/main/scala
+RUN --mount=type=cache,target=/root/.sbt \
+    --mount=type=cache,target=/root/.cache/coursier \
+    printf '[repositories]\ncentral: https://repo.maven.apache.org/maven2/\n' > /tmp/repos && \
+    java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
+      -jar /tmp/sbt.jar stageBasis
+
+FROM ${BASIS_IMAGE} AS basis
+
+# Iceberg's Parquet codecs otherwise extract shared libraries into /tmp at runtime.
+# Use the libraries from Basis's own Spark JARs so a noexec tmpfs works.
+FROM basis AS codecs
+RUN set -eu; arch="$(uname -m)"; zstd_arch="$arch"; \
+    if [ "$arch" = x86_64 ]; then zstd_arch=amd64; fi; \
+    mkdir /tmp/native; \
+    unzip -p "$SPARK_HOME"/jars/zstd-jni-*.jar "linux/$zstd_arch/libzstd-jni-*.so" > /tmp/native/libzstd-jni.so; \
+    unzip -p "$SPARK_HOME"/jars/snappy-java-*.jar "org/xerial/snappy/native/Linux/$arch/libsnappyjava.so" > /tmp/native/libsnappyjava.so; \
+    test -s /tmp/native/libzstd-jni.so && test -s /tmp/native/libsnappyjava.so
+
+FROM basis
+# Keep Basis's non-root user and entrypoint. Resolve connectors at build time only.
+COPY --from=codecs --chown=0:0 /tmp/native/ /opt/spark/native/
+ENV JAVA_TOOL_OPTIONS="-DZstdNativePath=/opt/spark/native/libzstd-jni.so -Dorg.xerial.snappy.lib.path=/opt/spark/native"
+ADD --chmod=0644 --checksum=sha256:3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82 \
+    https://repo.maven.apache.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar \
+    /opt/spark/jars/
+ADD --chmod=0644 --checksum=sha256:dd7e49ffa4ac9b215bed846581991259e3aec9bb2fa08d6cec029c46cd66d957 \
+    https://repo.maven.apache.org/maven2/org/apache/iceberg/iceberg-aws-bundle/1.12.0/iceberg-aws-bundle-1.12.0.jar \
+    /opt/spark/jars/
+COPY --from=build --chmod=0644 /src/apache-spark/streaming-upsert/target/basis/open-lake-upsert.jar /opt/spark/
+RUN --mount=from=build,source=/src/apache-spark/streaming-upsert/target/basis/required-jars,target=/tmp/required-jars \
+    set -eu; test "$(id -u):$(id -g)" = 9999:9999; \
+    test -r "$SPARK_HOME/open-lake-upsert.jar"; test ! -w "$SPARK_HOME/open-lake-upsert.jar"; \
+    while read -r jar; do \
+      test -r "$SPARK_HOME/jars/$jar" || { echo "Missing expected runtime JAR: $jar" >&2; exit 1; }; \
+    done < /tmp/required-jars
+
+CMD ["spark-submit", "--master", "local[2]", "--class", "openlakeupsert.Main", "/opt/spark/open-lake-upsert.jar", "/config/pipeline.yaml"]
