@@ -17,11 +17,19 @@ sink:
 
 dedupe:
   sql: |
-    SELECT customer_id, name, event_seq, is_deleted
+    SELECT customer_id, event_seq, is_deleted,
+      CASE WHEN is_deleted AND latest_active IS NOT NULL THEN latest_active.name
+           ELSE name END AS name,
+      latest_active.event_seq AS active_seq
     FROM (
       SELECT customer_id, name, event_seq, is_deleted,
-        row_number() OVER (PARTITION BY customer_id ORDER BY event_seq DESC) AS rank_in_batch
+        row_number() OVER event_order AS rank_in_batch,
+        -- Keep the active row together, including an intentionally null name.
+        first_value(CASE WHEN is_deleted IS NOT TRUE THEN struct(event_seq, name) END)
+          IGNORE NULLS OVER (PARTITION BY customer_id ORDER BY event_seq DESC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS latest_active
       FROM {{batch}}
+      WINDOW event_order AS (PARTITION BY customer_id ORDER BY event_seq DESC)
     )
     WHERE rank_in_batch = 1
 
@@ -31,6 +39,7 @@ merge:
     MERGE INTO {{sink}} t USING {{batch}} s
     ON t.customer_id = s.customer_id
     WHEN MATCHED AND s.event_seq > t.event_seq AND s.is_deleted
+      AND (s.active_seq IS NULL OR s.active_seq <= t.event_seq)
       THEN UPDATE SET is_deleted = true, event_seq = s.event_seq
     WHEN MATCHED AND s.event_seq > t.event_seq
       THEN UPDATE SET name = s.name, event_seq = s.event_seq, is_deleted = s.is_deleted

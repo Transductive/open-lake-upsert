@@ -1,12 +1,15 @@
 package openlakeupsert
 
 import java.util.UUID
+import org.apache.iceberg.Schema
+import org.apache.iceberg.spark.Spark3Util
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableInfo}
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType}
 import org.slf4j.LoggerFactory
 
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 private[openlakeupsert] case class TableRef(catalog: String, id: Identifier) {
@@ -33,6 +36,20 @@ private[openlakeupsert] object IcebergTables {
     val uuid: UUID = UUID.fromString(table.id())
     // A live sink check only needs its identity.
     lazy val schema: StructType = new TableInfo.Builder().withColumns(table.columns()).build().schema()
+    // Use the same Spark catalog result. Spark's StructType alone loses Iceberg field IDs.
+    lazy val icebergSchema: Schema = Spark3Util.toIcebergTable(table).schema()
+  }
+
+  def addedColumns(previous: Schema, current: Schema): Seq[String] = {
+    if (previous.asStruct() == current.asStruct()) return Seq.empty
+    previous.columns().asScala.foreach { field =>
+      require(current.asStruct().field(field.fieldId()) == field,
+        s"Source column '${field.name()}' (Iceberg field ID ${field.fieldId()}) changed or was removed. " +
+          "Only top-level additions are supported. Review the sink mapping and checkpoint")
+    }
+    current.columns().asScala.collect {
+      case field if previous.asStruct().field(field.fieldId()) == null => field.name()
+    }.toSeq
   }
 
   def refresh(spark: SparkSession, ref: TableRef): TableState = {
@@ -74,6 +91,8 @@ private[openlakeupsert] object IcebergTables {
 
     val sourceFields = initial.schema
     val merge = config.merge
+    val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration, initial, merge.primaryKeys)
+    checkpoint.checkSource(config.sink.evolveSchema)
     val referenced = merge.primaryKeys ++ config.orderBy ++ merge.softDelete.map(_.column)
     val unknown = referenced.distinct.filterNot(sourceFields.fieldNames.contains)
     require(unknown.isEmpty, s"Unknown columns in ${source.sql}: ${unknown.mkString(", ")}")
@@ -87,7 +106,6 @@ private[openlakeupsert] object IcebergTables {
       }
     }
 
-    val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration)
     val sameName = spark.sessionState.conf.resolver
     val evolvable = projected.filter(field => written.forall(_.exists(sameName(_, field.name))))
 
@@ -134,6 +152,7 @@ private[openlakeupsert] object IcebergTables {
       spark.catalog.refreshTable(sink.sql)
       SqlValidation.checking(s"dedupe / MERGE for ${sink.sql}")(verify(None))
     }
+    checkpoint.recordSource()
     target.uuid
   }
 

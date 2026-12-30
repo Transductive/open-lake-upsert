@@ -1,10 +1,13 @@
 package openlakeupsert
 
-import org.apache.spark.sql.types.{IntegerType, StringType, StructType}
+import org.apache.iceberg.Schema
+import org.apache.iceberg.types.Types.{IntegerType, NestedField, StringType}
 
 class PipelineRunnerSuite extends munit.FunSuite {
-  private val initial = new StructType().add("id", IntegerType)
-  private val extended = initial.add("region", StringType)
+  private val id = NestedField.optional(1, "id", IntegerType.get())
+  private val region = NestedField.optional(2, "region", StringType.get())
+  private val initial = new Schema(id)
+  private val extended = new Schema(id, region)
 
   private def retryable(): Throwable = {
     val condition = intercept[RetryableCondition.ColumnsAdded] {
@@ -20,9 +23,10 @@ class PipelineRunnerSuite extends munit.FunSuite {
     for ((source, current, evolve) <- Seq(
       (initial, extended, false),
       (extended, initial, true),
-      (initial, new StructType().add("id", StringType).add("region", StringType), true)
+      (initial, new Schema(NestedField.optional(1, "id", StringType.get()), region), true),
+      (initial, new Schema(NestedField.optional(3, "id", IntegerType.get())), true)
     )) {
-      val error = intercept[IllegalStateException](SparkUpsert.validateProjection(source, current, evolve))
+      val error = intercept[RuntimeException](SparkUpsert.validateProjection(source, current, evolve))
       assertEquals(RetryableCondition.find(error), None)
     }
   }

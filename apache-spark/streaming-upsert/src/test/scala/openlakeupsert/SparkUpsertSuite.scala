@@ -448,6 +448,66 @@ class SparkUpsertSuite extends munit.FunSuite {
     assertEquals(spark.table(target).select("name").collect().toList, List(Row("Alicia")))
   }
 
+  test("a reused checkpoint rejects another source or key set before DDL or recovery") {
+    val events = "lake.raw.bound_events"
+    val other = "lake.raw.other_events"
+    val target = "lake.raw.bound_state"
+    val progress = dir.resolve("bound")
+    spark.sql(s"CREATE TABLE $events (tenant INT, id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"CREATE TABLE $other (tenant INT, id INT, seq BIGINT, wrong_column STRING) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 7, 1)")
+    val job = config.copy(source = Source(events), sink = Sink(Some(target), evolveSchema = true),
+      stream = Stream(progress.toString, "availableNow", dropCheckpointWhenSinkRecreated = true),
+      merge = Merge(Seq("tenant", "id"), Seq("seq")))
+    drain(job)
+    val metadata = Files.readString(progress.resolve("metadata"))
+    val binding = Files.readString(progress.resolve("_open_lake_upsert_source.json"))
+    def refused(bad: Config, reason: String): Unit = {
+      val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, bad))
+      assert(error.getMessage.contains(reason), error.getMessage)
+      assertEquals(Files.readString(progress.resolve("metadata")), metadata)
+      assertEquals(Files.readString(progress.resolve("_open_lake_upsert_source.json")), binding)
+    }
+    val switched = job.copy(source = Source(other))
+    refused(switched, "Source UUID")
+    spark.sql(s"ALTER TABLE $events ADD COLUMN pending STRING")
+    refused(job.copy(merge = job.merge.copy(primaryKeys = Seq("id"))), "Primary keys")
+    spark.catalog.refreshTable(target)
+    assertEquals(spark.table(target).columns.toList, List("tenant", "id", "seq"))
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 7, 1L)))
+    spark.sql(s"DROP TABLE $target")
+    refused(switched, "Source UUID")
+    assert(!spark.catalog.tableExists(target))
+  }
+
+  test("a legacy checkpoint adopts the source and detects offline renames on subsequent starts") {
+    val events = "lake.raw.legacy_events"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("legacy")
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      merge = Merge(Seq("tenant", "id"), Seq("seq")), sink = Sink(evolveSchema = true))
+    spark.sql(s"CREATE TABLE $events (tenant INT, id INT, seq BIGINT, name STRING) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 7, 1, 'Alice')")
+    drain(job)
+    val metadata = Files.readString(progress.resolve("metadata"))
+    val binding = progress.resolve("_open_lake_upsert_source.json")
+    val file = new org.apache.hadoop.fs.Path(binding.toUri)
+    assert(file.getFileSystem(spark.sparkContext.hadoopConfiguration).delete(file, false))
+    spark.sql(s"INSERT INTO $events VALUES (1, 7, 2, 'Alicia')")
+    drain(job)
+    assert(Files.exists(binding))
+    assertEquals(Files.readString(progress.resolve("metadata")), metadata)
+    drain(job.copy(merge = job.merge.copy(primaryKeys = Seq("id", "tenant"))))
+    val saved = Files.readString(binding)
+    spark.sql(s"ALTER TABLE $events RENAME COLUMN name TO full_name")
+    val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+    assert(error.getMessage.contains("name"), error.getMessage)
+    assertEquals(Files.readString(binding), saved)
+    spark.catalog.refreshTable(target)
+    assertEquals(spark.table(target).columns.toList, List("tenant", "id", "seq", "name"))
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 7, 2L, "Alicia")))
+  }
+
   test("a live replacement stops before the next MERGE or checkpoint commit by default") {
     val events = "lake.raw.replaced_while_running"
     val target = events + "_streaming_upsert"
@@ -533,6 +593,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     drain(replay)
     val fresh = Files.readString(progress.resolve("metadata"))
     assert(fresh != metadata)
+    assert(Files.exists(progress.resolve("_open_lake_upsert_source.json")))
     val archived = scala.util.Using.resource(Files.list(dir)) { paths =>
       paths.filter(_.getFileName.toString.startsWith("recovery.previous-")).findFirst().get()
     }
@@ -546,6 +607,26 @@ class SparkUpsertSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
     drain(replay)
     assertEquals(spark.table(target).orderBy("id").collect().toList, List(Row(1, 3L), Row(2, 1L)))
+  }
+
+  test("custom.yaml keeps the latest eligible name when an update and delete arrive together") {
+    val events = "lake.raw.example_events"
+    val yaml = Files.readString(java.nio.file.Paths.get("examples/custom.yaml"))
+    val job = Config.parse(yaml, Map("CHECKPOINT_LOCATION" -> dir.resolve("example").toString))
+      .copy(source = Source(events))
+    val target = job.sink.table.get
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.curated")
+    spark.sql(s"CREATE TABLE $events (customer_id BIGINT, name STRING, event_seq BIGINT, is_deleted BOOLEAN) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 'Alice', 1, false), (2, 'Bob', 5, false), (3, 'Carol', 1, false)")
+    drain(job)
+    spark.sql(s"""INSERT INTO $events VALUES (1, 'Alicia', 2, false), (1, NULL, 3, true),
+                 |(2, 'older', 4, false), (2, NULL, 6, true),
+                 |(3, NULL, 2, false), (3, NULL, 3, true),
+                 |(4, 'Dora', 1, false), (4, NULL, 2, true)""".stripMargin)
+    drain(job)
+    assertEquals(spark.table(target).orderBy("customer_id").collect().toList, List(
+      Row(1L, "Alicia", 3L, true), Row(2L, "Bob", 6L, true),
+      Row(3L, null, 3L, true), Row(4L, "Dora", 2L, true)))
   }
 
   test("a soft delete retains the latest eligible payload across micro-batch boundaries") {
@@ -663,6 +744,10 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(error.getMessage.contains("region"))
     drain(job.copy(sink = Sink(evolveSchema = true)))
     assertEquals(spark.table(events + "_streaming_upsert").collect().toList, List(Row(1, 2L, "east")))
+    spark.sql(s"ALTER TABLE $events DROP COLUMN region")
+    spark.sql(s"ALTER TABLE $events ADD COLUMN region STRING")
+    val replaced = intercept[IllegalArgumentException](SparkUpsert.start(spark, job.copy(sink = Sink(evolveSchema = true))))
+    assert(replaced.getMessage.contains("region") && replaced.getMessage.contains("field ID"), replaced.getMessage)
   }
 
   test("committed progress resets a one-restart budget between two source additions") {

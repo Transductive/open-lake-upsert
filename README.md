@@ -206,6 +206,25 @@ println(sql.dedupe)
 println(sql.merge)
 ```
 
+### Reusing a checkpoint
+
+Before creating or altering a sink or archiving a checkpoint, the job checks the
+source Iceberg UUID, configured primary keys and source schema against the
+previous run. The checkpoint stores these in `_open_lake_upsert_source.json`.
+Reordering a composite key is fine. A different key set or source UUID stops
+startup, even with sink recovery enabled. For SQL-only pipelines, the check
+covers the keys declared in `merge.primaryKeys`.
+
+Each existing source field must keep its Iceberg field ID, name and definition.
+This catches a rename or a drop and re-add under the same name while the job
+was offline. Additions of top-level fields require `sink.evolveSchema: true`.
+After verifying the sink, the job saves the updated schema for the next start.
+These checks use catalog metadata and checkpoint files, with no table scan.
+
+When upgrading an older checkpoint, first start with its original source and
+keys. The job warns that it cannot verify earlier input changes, keeps the
+offsets and records the current input after verification.
+
 ### Recovering a missing or replaced sink
 
 Spark checkpoints track source progress. Reusing old offsets with an empty table would
@@ -247,6 +266,12 @@ alongside the winning delete marker and version. Otherwise the existing payload 
 A delete with no prior state or active event inserts the supplied row, preserving its version.
 An active event replaces all source fields when its version wins. Consumers can select
 active rows with `WHERE is_deleted IS NOT TRUE`.
+
+The [custom SQL example](apache-spark/streaming-upsert/examples/custom.yaml)
+shows the same behavior. With Alice at sequence 1 in the sink, an update to
+Alicia at 2 and a delete at 3 in one batch produce `(Alicia, 3, true)`. The
+de-dupe query carries the latest active name and sequence into the MERGE.
+If that active event is older than the sink row, only the marker and sequence change.
 
 `merge.softDelete.values` defaults to `["true"]`. For an operation column, use
 `softDelete: {column: operation, values: [DELETE, D]}`. Values match the marker's

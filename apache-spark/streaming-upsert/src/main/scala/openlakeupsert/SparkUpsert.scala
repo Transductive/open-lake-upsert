@@ -1,6 +1,7 @@
 package openlakeupsert
 
 import java.util.UUID
+import org.apache.iceberg.Schema
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -23,6 +24,7 @@ object SparkUpsert {
     val source = IcebergTables.resolve(spark, config.source.table)
     val initial = IcebergTables.refresh(spark, source)
     val sourceId = initial.uuid
+    val sourceSchema = initial.icebergSchema
     val schema = initial.schema
     val trigger = config.stream.trigger match {
       case "availableNow" => Trigger.AvailableNow()
@@ -44,7 +46,7 @@ object SparkUpsert {
         // The stream projection is fixed at analysis time. Never checkpoint a stale projection.
         val current = IcebergTables.refresh(batch.sparkSession, source)
         require(sourceId == current.uuid, s"Source ${source.sql} was replaced during streaming")
-        validateProjection(schema, current.schema, config.sink.evolveSchema)
+        validateProjection(sourceSchema, current.icebergSchema, config.sink.evolveSchema)
         writer.upsert(batch, batchId, () =>
           IcebergTables.checkSink(batch.sparkSession, sink, sourceId, sinkId,
             config.stream.dropCheckpointWhenSinkRecreated))
@@ -52,15 +54,12 @@ object SparkUpsert {
       .start()
   }
 
-  private[openlakeupsert] def validateProjection(expected: StructType, current: StructType, evolve: Boolean): Unit = {
-    if (expected != current) {
-      val added = current.fieldNames.diff(expected.fieldNames)
-      if (added.isEmpty || !expected.forall(current.contains)) {
-        throw new IllegalStateException("Source schema changed beyond top-level additions. Review the sink mapping")
-      }
+  private[openlakeupsert] def validateProjection(expected: Schema, current: Schema, evolve: Boolean): Unit = {
+    val added = IcebergTables.addedColumns(expected, current)
+    if (added.nonEmpty) {
       if (!evolve) throw new IllegalStateException(
-        s"Source columns added (${added.mkString(", ")}). Enable sink.evolveSchema or update the sink before restarting")
-      throw new RetryableCondition.ColumnsAdded(added.toSeq)
+        s"Source columns added (${added.mkString(", ")}). Enable sink.evolveSchema before restarting")
+      throw new RetryableCondition.ColumnsAdded(added)
     }
   }
 
