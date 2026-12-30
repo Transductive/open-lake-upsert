@@ -1,0 +1,11 @@
+.bsp/
+.idea/
+.metals/
+.bloop/
+.vscode/
+target/
+project/project/
+spark-warehouse/
+artifacts/
+*.log
+.env

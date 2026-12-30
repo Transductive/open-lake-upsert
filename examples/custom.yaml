@@ -1,0 +1,33 @@
+# Supply catalog settings through spark-submit --conf or spark-defaults.conf.
+source:
+  table: lake.raw.customers
+stream:
+  checkpoint: ${CHECKPOINT_LOCATION}
+  trigger: availableNow
+
+sink:
+  table: lake.curated.customer_state
+  createSql: |
+    CREATE TABLE IF NOT EXISTS {{sink}} (
+      customer_id BIGINT, name STRING, event_seq BIGINT, is_deleted BOOLEAN
+    ) USING iceberg
+    PARTITIONED BY (bucket(16, customer_id))
+
+dedupe:
+  sql: |
+    SELECT customer_id, name, event_seq, is_deleted
+    FROM (
+      SELECT *, row_number() OVER (PARTITION BY customer_id ORDER BY event_seq DESC) AS rank_in_batch
+      FROM {{batch}}
+    )
+    WHERE rank_in_batch = 1
+
+merge:
+  primaryKeys: [customer_id]
+  sql: |
+    MERGE INTO {{sink}} t USING {{batch}} s
+    ON t.customer_id = s.customer_id
+    WHEN MATCHED AND s.event_seq > t.event_seq AND s.is_deleted
+      THEN UPDATE SET is_deleted = true, event_seq = s.event_seq
+    WHEN MATCHED AND s.event_seq > t.event_seq THEN UPDATE SET *
+    WHEN NOT MATCHED THEN INSERT *

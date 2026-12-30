@@ -1,0 +1,23 @@
+engine: spark
+spark:
+  spark.sql.catalog.lake: org.apache.iceberg.spark.SparkCatalog
+  spark.sql.catalog.lake.type: rest
+  spark.sql.catalog.lake.uri: ${ICEBERG_REST_URI}
+  spark.sql.catalog.lake.warehouse: ${ICEBERG_WAREHOUSE}
+
+source:
+  table: lake.raw.customers
+  options:
+    streaming-skip-overwrite-snapshots: true
+    streaming-skip-delete-snapshots: true
+
+stream:
+  checkpoint: ${CHECKPOINT_LOCATION}
+  trigger: 1 minute
+
+merge:
+  primaryKeys: [customer_id]
+  orderBy: [event_time, event_seq]
+  softDelete:
+    column: is_deleted
+    values: [true]

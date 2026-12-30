@@ -1,0 +1,21 @@
+engine: spark
+spark:
+  spark.sql.catalog.lake: org.apache.iceberg.spark.SparkCatalog
+  spark.sql.catalog.lake.catalog-impl: org.apache.iceberg.aws.glue.GlueCatalog
+  spark.sql.catalog.lake.io-impl: org.apache.iceberg.aws.s3.S3FileIO
+  spark.sql.catalog.lake.warehouse: ${ICEBERG_WAREHOUSE}
+
+source:
+  table: lake.raw.customer_events
+stream:
+  checkpoint: ${CHECKPOINT_LOCATION}
+  trigger: 1 minute
+sink:
+  table: lake.curated.customers
+  evolveSchema: true
+merge:
+  primaryKeys: [tenant_id, customer_id]
+  orderBy: [event_seq]
+  softDelete:
+    column: operation
+    values: [DELETE, D]

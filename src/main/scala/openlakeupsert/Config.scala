@@ -1,0 +1,115 @@
+package openlakeupsert
+
+import java.nio.file.{Files, Path}
+import java.util.regex.Matcher
+
+import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.{ArrayNode, ObjectNode, TextNode}
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory
+import com.fasterxml.jackson.module.scala.DefaultScalaModule
+
+import scala.jdk.CollectionConverters._
+
+case class Source(table: String, options: Map[String, String] = Map.empty)
+case class Stream(checkpoint: String, trigger: String = "1 minute")
+case class Sink(
+    table: Option[String] = None,
+    createSql: Option[String] = None,
+    evolveSchema: Boolean = false
+)
+case class Dedupe(
+    enabled: Boolean = true,
+    orderBy: Seq[String] = Seq.empty,
+    sql: Option[String] = None
+)
+case class SoftDelete(column: String, values: Seq[String] = Seq("true"))
+case class Merge(
+    primaryKeys: Seq[String] = Seq.empty,
+    orderBy: Seq[String] = Seq.empty,
+    softDelete: Option[SoftDelete] = None,
+    sql: Option[String] = None
+)
+case class Config(
+    source: Source,
+    stream: Stream,
+    merge: Merge,
+    sink: Sink = Sink(),
+    dedupe: Dedupe = Dedupe(),
+    spark: Map[String, String] = Map.empty,
+    engine: String = "spark"
+) {
+  def dedupeOrder: Seq[String] =
+    if (dedupe.orderBy.nonEmpty) dedupe.orderBy else merge.orderBy
+
+  def validate(): Unit = {
+    def nonBlank(value: String): Boolean = value != null && value.trim.nonEmpty
+    require(source != null && nonBlank(source.table), "source.table is required")
+    require(stream != null && nonBlank(stream.checkpoint), "stream.checkpoint is required")
+    require(nonBlank(stream.trigger), "stream.trigger must be a duration or availableNow")
+    require(merge != null, "merge is required")
+    require(merge.primaryKeys.nonEmpty || merge.sql.isDefined, "Provide merge.primaryKeys or merge.sql")
+    require(sink.table.forall(nonBlank), "sink.table must be non-empty")
+
+    def columns(name: String, names: Seq[String]): Unit = {
+      require(names.forall(nonBlank) && names.distinct == names, s"$name must contain distinct column names")
+    }
+    columns("merge.primaryKeys", merge.primaryKeys)
+    columns("merge.orderBy", merge.orderBy)
+    columns("dedupe.orderBy", dedupe.orderBy)
+    require(dedupe.sql.isEmpty || dedupe.orderBy.isEmpty, "Choose dedupe.orderBy or dedupe.sql")
+    require(dedupe.enabled || (dedupe.sql.isEmpty && dedupe.orderBy.isEmpty),
+      "Remove dedupe.sql and dedupe.orderBy when dedupe is disabled")
+    if (dedupe.enabled && dedupe.sql.isEmpty && dedupeOrder.nonEmpty) {
+      require(merge.primaryKeys.nonEmpty, "Window deduplication requires merge.primaryKeys")
+    }
+    merge.softDelete.foreach { marker =>
+      require(nonBlank(marker.column), "merge.softDelete.column is required")
+      require(marker.values.nonEmpty && marker.values.forall(nonBlank), "Provide soft delete values")
+      require(!merge.primaryKeys.contains(marker.column), "The soft delete marker cannot be a primary key")
+    }
+    merge.sql.foreach { sql =>
+      require(merge.softDelete.isEmpty && merge.orderBy.isEmpty,
+        "Custom merge.sql owns ordering and soft deletes. Set dedupe.orderBy for window deduplication")
+      require(sql.contains("{{sink}}") && sql.contains("{{batch}}"), "merge.sql needs {{sink}} and {{batch}}")
+    }
+    dedupe.sql.foreach(sql => require(sql.contains("{{batch}}"), "dedupe.sql needs {{batch}}"))
+    sink.createSql.foreach(sql => require(sql.contains("{{sink}}"), "sink.createSql needs {{sink}}"))
+  }
+}
+
+object Config {
+  private val mapper = new ObjectMapper(new YAMLFactory())
+    .registerModule(DefaultScalaModule)
+    .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+    .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+  private val variable = """\$\{([A-Za-z_][A-Za-z0-9_]*)\}""".r
+
+  def load(path: Path): Config = parse(Files.readString(path), sys.env)
+
+  def parse(yaml: String, env: Map[String, String]): Config = {
+    // Expand parsed strings so environment values cannot change the YAML structure.
+    def expand(node: JsonNode): JsonNode = node match {
+      case obj: ObjectNode =>
+        obj.propertyStream().iterator().asScala.foreach(entry => entry.setValue(expand(entry.getValue)))
+        obj
+      case arr: ArrayNode =>
+        (0 until arr.size()).foreach(i => arr.set(i, expand(arr.get(i))))
+        arr
+      case str: TextNode =>
+        TextNode.valueOf(variable.replaceAllIn(str.asText(), m => {
+          val name = m.group(1)
+          val value = env.getOrElse(name, throw new IllegalArgumentException(s"Missing environment variable $name"))
+          Matcher.quoteReplacement(value)
+        }))
+      case _ => node
+    }
+
+    val root = mapper.readTree(yaml)
+    require(root != null && root.isObject, "Expected a YAML mapping")
+    val config = mapper.treeToValue(expand(root), classOf[Config])
+    config.validate()
+    config
+  }
+}
