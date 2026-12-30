@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Scala tests and packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: sbt
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+      - name: Build Spark and DuckDB without Lakecursor
+        run: |
+          sbt -batch test package
+          test ! -d apache-spark/lakecursor-plugin/target/lakecursor
+          jar tf apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-*.jar > "$RUNNER_TEMP/core-jar"
+          if grep -E '^(io/transductive/lakecursor/|openlakeupsert/LakecursorPlugin|META-INF/services/openlakeupsert.ReportingPlugin)' "$RUNNER_TEMP/core-jar"; then
+            echo "Unexpected Lakecursor SDK or plugin in the core JAR" >&2
+            exit 1
+          fi
+      - name: Test and package the optional plugin
+        run: sbt -batch lakecursorPlugin/test lakecursorPlugin/package
+
+  images:
+    name: Basis images and Iceberg checkpoint recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: apache-spark/streaming-upsert
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke test the default image on Java 17
+        run: |
+          docker build -f Dockerfile -t open-lake-upsert:ci ../..
+          docker run --rm --network none --hostname localhost --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=17 \
+            open-lake-upsert:ci bash /tests/basis-smoke.sh
+      - name: Build and smoke test reporting on Java 21
+        run: |
+          docker build --target lakecursor -f Dockerfile -t open-lake-upsert:ci-lakecursor ../..
+          server=$(docker run --rm -d --network none --hostname localhost -e LAKECURSOR_DATABASE_URL=memory \
+            ghcr.io/transductive/lakecursor:v0.0.3@sha256:5e52601dea03c1c96d838862f5cb8477db23234954e1d281d101a0d5488bd48b)
+          trap 'docker stop "$server"' EXIT
+          docker run --rm --network "container:$server" --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=21 -e LAKECURSOR_ENDPOINT=http://127.0.0.1:7878 \
+            open-lake-upsert:ci-lakecursor bash /tests/basis-smoke.sh
