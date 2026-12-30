@@ -68,8 +68,11 @@ case class Config(
     dedupe: Dedupe = Dedupe(),
     spark: Map[String, String] = Map.empty,
     engine: String = "spark",
-    lakecursor: Lakecursor = Lakecursor()
+    lakecursor: Lakecursor = Lakecursor(),
+    format: String = "iceberg"
 ) {
+  def isDelta: Boolean = format == "delta"
+
   def orderBy: Seq[String] =
     if (merge.orderBy.nonEmpty) merge.orderBy else dedupe.orderBy
 
@@ -79,6 +82,25 @@ case class Config(
     require(stream != null && nonBlank(stream.checkpoint), "stream.checkpoint is required")
     require(nonBlank(stream.trigger), "stream.trigger must be a duration or availableNow")
     require(stream.maxRestarts >= 0, "stream.maxRestarts must be non-negative")
+    require(format == "iceberg" || isDelta, "format must be iceberg or delta")
+    if (isDelta) {
+      require(engine == "spark", "Delta requires the Spark engine")
+      require(!lakecursor.enabled, "The Lakecursor plugin only supports Iceberg sources")
+      require(sink.mergeMode.isEmpty && sink.formatVersion.isEmpty && sink.sortOrder.isEmpty,
+        "sink.mergeMode, sink.formatVersion and sink.sortOrder are Iceberg-only settings")
+      require(merge.softDelete.isEmpty, "Delta mirrors physical changes through Change Data Feed. Omit merge.softDelete")
+      require(orderBy.isEmpty, "Delta uses commit order. Omit merge.orderBy and dedupe.orderBy")
+      source.options.foreach { case (name, value) =>
+        val supported = name.toLowerCase(Locale.ROOT) match {
+          case "readchangefeed" | "readchangedata" => "true".equalsIgnoreCase(value)
+          case "ignorechanges" | "ignoredeletes" | "skipchangecommits" => "false".equalsIgnoreCase(value)
+          case "streaming-skip-overwrite-snapshots" | "streaming-skip-delete-snapshots" |
+              "excluderegex" | "endingversion" | "endingtimestamp" => false
+          case _ => true
+        }
+        require(supported, s"source.options.$name conflicts with Delta Change Data Feed")
+      }
+    }
     if (lakecursor.enabled) {
       require(engine == "spark", "lakecursor is supported only by the Spark pipeline")
       require(nonBlank(lakecursor.endpoint), "lakecursor.endpoint is required when enabled")
@@ -105,10 +127,10 @@ case class Config(
       "dedupe.orderBy and merge.orderBy must match in the same order")
     require(dedupe.sql.isEmpty || dedupe.orderBy.isEmpty, "Choose dedupe.orderBy or dedupe.sql")
     if (dedupe.sql.isEmpty) {
-      require(orderBy.nonEmpty, "Window deduplication requires merge.orderBy or dedupe.orderBy")
+      require(isDelta || orderBy.nonEmpty, "Window deduplication requires merge.orderBy or dedupe.orderBy")
       require(merge.primaryKeys.nonEmpty, "Window deduplication requires merge.primaryKeys")
     } else if (merge.sql.isEmpty) {
-      require(merge.orderBy.nonEmpty, "A generated MERGE with dedupe.sql requires merge.orderBy")
+      require(isDelta || merge.orderBy.nonEmpty, "A generated MERGE with dedupe.sql requires merge.orderBy")
     }
     if (orderBy.nonEmpty) {
       require(orderBy.exists(name => !merge.primaryKeys.contains(name)),

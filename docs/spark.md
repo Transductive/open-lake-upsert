@@ -1,8 +1,9 @@
-# Spark upsert guide
+# Iceberg upserts with Spark
 
 [Overview](../README.md) · [YAML settings](#pipeline-settings) · [Basis image](#run-spark-on-basis) · [spark-submit](#run-spark) · [Recovery](#automatic-restarts)
 
-Use this guide to configure a pipeline and inspect the SQL it runs. Commands
+This guide covers the default Iceberg pipeline. For Delta Lake, see
+[Delta Change Data Feed](delta.md). Commands
 start in the repository root. Spark reads YAML on the driver and expands
 `${NAME}` from the driver's environment.
 
@@ -558,7 +559,7 @@ unique to this pipeline and accessible through Spark's Hadoop filesystem.
 spark-submit \
   --class openlakeupsert.Main \
   --packages org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0,com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.21.2 \
-  target/scala-2.13/open-lake-upsert_2.13-0.0.1.jar examples/rest.yaml
+  target/scala-2.13/open-lake-upsert_2.13-0.0.2.jar examples/rest.yaml
 ```
 
 For Glue, set `ICEBERG_WAREHOUSE` to an S3 URI, configure the AWS region and credentials
@@ -568,7 +569,7 @@ through the AWS SDK provider chain and set `CHECKPOINT_LOCATION`.
 spark-submit \
   --class openlakeupsert.Main \
   --packages org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0,org.apache.iceberg:iceberg-aws-bundle:1.12.0,com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.21.2 \
-  target/scala-2.13/open-lake-upsert_2.13-0.0.1.jar examples/glue.yaml
+  target/scala-2.13/open-lake-upsert_2.13-0.0.2.jar examples/glue.yaml
 ```
 
 Spark must be able to read the YAML file on the driver. Use `--files` to distribute

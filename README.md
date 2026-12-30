@@ -1,10 +1,16 @@
 # open-lake-upsert
 
-Keep an Apache Iceberg table up to date from an append-only Iceberg event stream.
-Give Spark your primary keys and ordering columns in YAML. Each micro-batch
-selects one row per key and runs a single `MERGE INTO`.
+Use Spark Structured Streaming to keep a table up to date. Each micro-batch
+selects one change per key and applies it with a single SQL `MERGE INTO`.
 
-[Try it locally](#try-it-locally) · [Spark guide](docs/spark.md) · [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) · [REST catalog](apache-spark/streaming-upsert/examples/rest.yaml) · [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml)
+| Source and sink | Ordering | Deletes |
+| --- | --- | --- |
+| [Apache Iceberg](docs/spark.md) (default) | Event time or sequence columns from YAML | Append a soft-delete marker |
+| [Delta Lake](docs/delta.md) (`format: delta`) | Latest Delta commit wins | A physical delete removes the matching row |
+
+[Try Iceberg locally](#try-it-locally) · [Try Delta locally](docs/delta.md#try-it-locally) · [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) · [REST catalog](apache-spark/streaming-upsert/examples/rest.yaml) · [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml)
+
+## Iceberg example
 
 ![Spark deduplicates two events for ID 7, merges the latest version into Iceberg and checkpoints the stream. Lakecursor optionally tracks Spark streaming progress and lag.](docs/architecture.svg)
 
@@ -32,7 +38,7 @@ The first run writes Alice. The second resumes from the same checkpoint,
 applies both events and checks the resulting row. Look for
 `resumed the checkpoint and preserved Alicia at sequence 3` in the output.
 
-## Configure your stream
+## Configure your Iceberg stream
 
 Start with the catalog settings from the [Glue](apache-spark/streaming-upsert/examples/glue.yaml)
 or [REST](apache-spark/streaming-upsert/examples/rest.yaml) example.
@@ -73,7 +79,7 @@ durable checkpoint for each stream.
 | Component | Status | Build from the repository root |
 | --- | --- | --- |
 | [Spark streaming upsert](apache-spark/streaming-upsert/) | Runs on [Basis](docs/spark.md#run-spark-on-basis) or [spark-submit](docs/spark.md#run-spark) | `sbt streamingUpsert/package` |
-| [Lakecursor reporting](apache-spark/lakecursor-plugin/) | [Optional plugin](docs/spark.md#optional-lakecursor-reporting) for streaming progress and lag | `sbt lakecursorPlugin/package` |
+| [Lakecursor reporting](apache-spark/lakecursor-plugin/) | [Optional plugin](docs/spark.md#optional-lakecursor-reporting) for Iceberg streaming progress and lag | `sbt lakecursorPlugin/package` |
 | [DuckDB micro-batch upsert](duckdb/microbatch-upsert/) | Experimental scaffold. Validates YAML only. | `sbt microbatchUpsert/package` |
 
 With JDK 17 or 21 and sbt, run `sbt test package` to build both engines.

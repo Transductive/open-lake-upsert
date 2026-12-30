@@ -9,17 +9,14 @@ import org.slf4j.LoggerFactory
 object SparkUpsert {
   private val sqlLog = LoggerFactory.getLogger("openlakeupsert.sql")
 
-  private val defaults = Map(
-    "streaming-skip-overwrite-snapshots" -> "true",
-    "streaming-skip-delete-snapshots" -> "true"
-  )
+  private def tables(config: Config): SparkTables = if (config.isDelta) DeltaTables else IcebergTables
 
   def run(spark: SparkSession, config: Config): Unit = {
     PipelineRunner.run(config.stream.maxRestarts)(progress => start(spark, config, progress))
     // foreachBatch writes through the stream's session. Refresh the caller once
     // after the final successful run, outside the batch commit and retry path.
     if (config.stream.trigger == "availableNow") spark.withActive {
-      val sink = config.sink.table.getOrElse(IcebergTables.resolve(spark, config.source.table).defaultSink.sql)
+      val sink = config.sink.table.getOrElse(tables(config).resolve(spark, config.source.table).defaultSink.sql)
       spark.catalog.refreshTable(sink)
     }
   }
@@ -32,8 +29,10 @@ object SparkUpsert {
   private def start(spark: SparkSession, config: Config, progress: PipelineRunner.RunProgress): PipelineRunner.QueryRun = spark.withActive {
     config.validate()
     val mapping = SqlValidation.validate(spark, config)
-    val source = IcebergTables.resolve(spark, config.source.table)
-    val initial = IcebergTables.refresh(spark, source)
+    val backend = tables(config)
+    val source = backend.resolve(spark, config.source.table)
+    val initial = backend.refresh(spark, source)
+    initial.validateSource(source)
     val sourceId = initial.uuid
     val sourceSchema = initial.projection
     val schema = initial.schema
@@ -41,16 +40,17 @@ object SparkUpsert {
       case "availableNow" => Trigger.AvailableNow()
       case interval => Trigger.ProcessingTime(interval)
     }
-    val input = spark.readStream.options(defaults ++ config.source.options).table(source.sql)
-    require(DataType.equalsIgnoreNullability(input.schema, schema),
+    val input = spark.readStream.options(backend.readOptions ++ config.source.options).table(source.sql)
+    val payload = if (config.isDelta) DeltaChanges.sourceFields(input.schema) else input.schema
+    require(DataType.equalsIgnoreNullability(payload, schema),
       "Stream projection differs from the refreshed source schema")
-    val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
+    val sink = config.sink.table.map(backend.resolve(spark, _)).getOrElse(source.defaultSink)
     val reporting = Reporting.prepare(config, source, sink)
-    val columns = input.columns.toSeq
+    val columns = schema.fieldNames.toSeq
     val resolved = mapping.resolveSource(config, columns)
     val writer = new BatchWriter(resolved, input.schema, sink.sql, mapping)
     val projected = SqlValidation.checking("dedupe.sql")(writer.projectedSchema(spark, schema))
-    val sinkId = IcebergTables.prepare(spark, resolved, source, initial, sink, projected, mapping, target =>
+    val sinkId = backend.prepare(spark, resolved, source, initial, sink, projected, mapping, target =>
       writer.verify(spark, input.schema, sink, target))
 
     val stream = input.writeStream
@@ -59,11 +59,11 @@ object SparkUpsert {
       .foreachBatch { (batch: DataFrame, batchId: Long) =>
         progress.batch(batchId) {
           // The stream projection is fixed at analysis time. Never checkpoint a stale projection.
-          val current = IcebergTables.refresh(batch.sparkSession, source)
+          val current = backend.refresh(batch.sparkSession, source)
           require(sourceId == current.uuid, s"Source ${source.sql} was replaced during streaming")
           validateProjection(sourceSchema, current.projection, config.sink.evolveSchema)
           writer.upsert(batch, batchId) {
-            IcebergTables.checkSink(batch.sparkSession, sink, sourceId, sinkId,
+            backend.checkSink(batch.sparkSession, sink, sourceId, sinkId,
               config.stream.dropCheckpointWhenSinkRecreated)
           }
         }
@@ -100,7 +100,7 @@ object SparkUpsert {
     def projectedSchema(spark: SparkSession, schema: StructType): StructType = mapping.projected match {
       case None => schema
       case Some(names) =>
-        val empty = spark.createDataFrame(java.util.Collections.emptyList[org.apache.spark.sql.Row](), schema)
+        val empty = spark.createDataFrame(java.util.Collections.emptyList[org.apache.spark.sql.Row](), sourceSchema)
         withDeduped(empty) {
           // Only user-selected fields belong to the sink. Exclude the soft-delete helper.
           val result = spark.table(output).schema
@@ -115,7 +115,7 @@ object SparkUpsert {
             require(actual.exists(name => projected(name).dataType == expected),
               s"dedupe.sql must preserve soft-delete column '${marker.column}' with type ${expected.sql}")
           }
-          projected
+          if (config.isDelta) DeltaChanges.payload(projected) else projected
         }
     }
 
@@ -126,13 +126,13 @@ object SparkUpsert {
       }
     }
 
-    def upsert(batch: DataFrame, batchId: Long)(checkSink: => IcebergTables.TableState): Unit = {
+    def upsert(batch: DataFrame, batchId: Long)(checkSink: => TableSnapshot): Unit = {
       val spark = batch.sparkSession
       sqlLog.info("Batch {} deduplication for {}\n{}", Long.box(batchId), sink, sql.dedupe)
       withDeduped(batch) {
         // Always check the UUID, including when the cache policy is explicit.
         val target = checkSink
-        val cache = config.dedupe.cache.getOrElse(target.copyOnWrite)
+        val cache = config.dedupe.cache.getOrElse(target.cacheByDefault)
         try {
           if (cache) {
             sqlLog.info("Batch {} cache for {}\n{}", Long.box(batchId), sink, cacheSql)

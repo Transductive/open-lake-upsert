@@ -5,7 +5,6 @@ import java.util.UUID
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.SchemaParser
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.slf4j.LoggerFactory
 import scala.util.Using
@@ -13,7 +12,7 @@ import scala.util.control.NonFatal
 
 /** Check the input before sink DDL or archival. Publish changes only after sink verification. */
 private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
-                                        source: IcebergTables.TableState, keys: Seq[String]) {
+                                        source: TableSnapshot, keys: Seq[String]) {
   private val log = LoggerFactory.getLogger(getClass)
   private val path = new Path(stream.checkpoint)
   private val fs = path.getFileSystem(hadoop)
@@ -46,15 +45,19 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
       val saved = json.readTree(in)
       require(saved.required("sourceUuid").isTextual && saved.required("primaryKeys").isArray,
         "Invalid source UUID or primary keys")
-      saved -> SchemaParser.fromJson(saved.required("schema").toString)
+      // Markers written before format selection always describe Iceberg.
+      val format = saved.path("format").asText("iceberg")
+      require(format == source.provider, s"Checkpoint format $format differs from ${source.provider}")
+      saved -> source.savedProjection(saved.required("schema").toString)
     }
   }
   private lazy val current = {
     val node = json.createObjectNode()
+    if (source.provider != "iceberg") node.put("format", source.provider)
     node.put("sourceUuid", source.uuid.toString)
     val primaryKeys = node.putArray("primaryKeys")
     keys.sorted.foreach(key => primaryKeys.add(key))
-    node.set[JsonNode]("schema", json.readTree(SchemaParser.toJson(source.icebergSchema)))
+    node.set[JsonNode]("schema", json.readTree(source.checkpointSchema))
     node
   }
 
@@ -65,7 +68,7 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
         s"Source UUID changed for checkpoint $path. Review the source and use a fresh checkpoint if switching tables")
       require(saved.required("primaryKeys") == current.get("primaryKeys"),
         s"Primary keys changed for checkpoint $path. Review the sink and use a fresh checkpoint if changing keys")
-      val added = IcebergTables.savedProjection(priorSchema).addedColumns(source.projection)
+      val added = priorSchema.addedColumns(source.projection)
       require(added.isEmpty || evolve,
         s"Source columns added (${added.mkString(", ")}). Enable sink.evolveSchema to resume $path")
     case None if fs.exists(binding) || fs.exists(metadata) =>
@@ -105,7 +108,7 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
   def bind(sink: String, uuid: UUID): Unit = {
     sinkUuid() match {
       case Some(previous) if previous == uuid => return
-      case Some(_) => reset(s"Sink $sink has a different Iceberg table UUID")
+      case Some(_) => reset(s"Sink $sink has a different ${source.provider.capitalize} table UUID")
       case None => ()
     }
     // Keep the original writeUTF format and never overwrite a competing writer's UUID.
