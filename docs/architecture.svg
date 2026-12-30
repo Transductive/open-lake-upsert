@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 404" width="1200" height="404"
      role="img" aria-labelledby="title description">
   <title id="title">Spark Structured Streaming upserts between Iceberg tables</title>
-  <desc id="description">For id 7, an update to Alicia at sequence 2 and a soft delete at sequence 3 arrive together. Inside foreachBatch, Spark SQL deduplicates by key and merges the newer version. The sink keeps Alicia, marks her deleted, and stores sequence 3. Spark checkpoints the stream. The optional Lakecursor listener reports progress.</desc>
+  <desc id="description">For id 7, an update to Alicia at sequence 2 and a soft delete at sequence 3 arrive together. Inside foreachBatch, Spark SQL deduplicates by key and merges the newer version. The sink keeps Alicia, marks her deleted, and stores sequence 3. Spark checkpoints the stream. The optional Lakecursor listener observes Spark streaming progress and tracks lag.</desc>
   <defs>
     <style>
       text { font-family: "Segoe UI", Arial, sans-serif; fill: #112e44; }
@@ -41,7 +41,7 @@
   <g transform="translate(384 22)">
     <rect width="432" height="238" rx="17" fill="#112e44"/>
     <text class="heading" x="216" y="47" text-anchor="middle" style="fill:#fff">Spark Structured Streaming</text>
-    <path d="M25 83H123M309 83H407" stroke="#446277" stroke-width="1.5"/>
+    <path d="M25 83H123M309 83H398" stroke="#446277" stroke-width="1.5"/>
     <text class="mono" x="216" y="89" text-anchor="middle" style="fill:#8ae4d9">foreachBatch</text>
     <g text-anchor="middle">
       <rect x="18" y="113" width="177" height="101" rx="10" fill="#21445e"/>
@@ -70,7 +70,9 @@
   <!-- The optional listener receives progress events, never the event rows. -->
   <g class="thin">
     <path stroke="#53728a" d="M489 260v12q0 12-12 12H338q-12 0-12 12v10m-7-7 7 7 7-7"/>
-    <path stroke="#7256a7" stroke-dasharray="6 7" d="M711 260v12q0 12 12 12h139q12 0 12 12v10"/>
+    <circle cx="786" cy="60" r="4" fill="#cdbaff"/>
+    <path stroke="#cdbaff" stroke-dasharray="6 7" d="M786 60h8q12 0 12 12v188"/>
+    <path stroke="#7256a7" stroke-dasharray="6 7" d="M806 260v12q0 12 12 12h44q12 0 12 12v10"/>
     <path stroke="#7256a7" d="m867 299 7 7 7-7"/>
   </g>
   <g transform="translate(145 320)">
@@ -88,6 +90,6 @@
     <text x="62" y="22" class="heading">Lakecursor</text>
     <rect x="207" y="-2" width="102" height="30" rx="15" fill="#e8e2f7"/>
     <text x="258" y="19" text-anchor="middle" font-size="17" font-weight="600" style="fill:#5c428e">Optional</text>
-    <text x="62" y="51" class="body">Batch progress and snapshot IDs</text>
+    <text x="62" y="51" class="body">Streaming progress and lag</text>
   </g>
 </svg>

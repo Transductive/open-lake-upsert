@@ -6,7 +6,7 @@ selects one row per key and runs a single `MERGE INTO`.
 
 [Try it locally](#try-it-locally) · [Spark guide](docs/spark.md) · [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) · [REST catalog](apache-spark/streaming-upsert/examples/rest.yaml) · [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml)
 
-![Spark deduplicates two events for ID 7, merges the latest version into Iceberg and checkpoints the stream. Lakecursor reporting is optional.](docs/architecture.svg)
+![Spark deduplicates two events for ID 7, merges the latest version into Iceberg and checkpoints the stream. Lakecursor optionally tracks Spark streaming progress and lag.](docs/architecture.svg)
 
 Alice changes her name to Alicia at sequence 2. A soft delete follows at
 sequence 3 in the same batch. The sink keeps **Alicia**, stores sequence **3**
@@ -73,7 +73,7 @@ durable checkpoint for each stream.
 | Component | Status | Build from the repository root |
 | --- | --- | --- |
 | [Spark streaming upsert](apache-spark/streaming-upsert/) | Runs on [Basis](docs/spark.md#run-spark-on-basis) or [spark-submit](docs/spark.md#run-spark) | `sbt streamingUpsert/package` |
-| [Lakecursor reporting](apache-spark/lakecursor-plugin/) | [Optional plugin](docs/spark.md#optional-lakecursor-reporting) for progress and checkpoint reporting | `sbt lakecursorPlugin/package` |
+| [Lakecursor reporting](apache-spark/lakecursor-plugin/) | [Optional plugin](docs/spark.md#optional-lakecursor-reporting) for streaming progress and lag | `sbt lakecursorPlugin/package` |
 | [DuckDB micro-batch upsert](duckdb/microbatch-upsert/) | Experimental scaffold. Validates YAML only. | `sbt microbatchUpsert/package` |
 
 With JDK 17 or 21 and sbt, run `sbt test package` to build both engines.
