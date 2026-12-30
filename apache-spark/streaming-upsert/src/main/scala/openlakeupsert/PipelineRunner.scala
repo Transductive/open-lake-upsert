@@ -22,12 +22,15 @@ private[openlakeupsert] object RetryableCondition {
 private[openlakeupsert] object PipelineRunner {
   private val log = LoggerFactory.getLogger(getClass)
 
-  def run(maxRestarts: Int)(start: RunProgress => StreamingQuery): Unit = {
+  final case class QueryRun(query: StreamingQuery, afterTermination: () => Unit = () => ())
+
+  def run(maxRestarts: Int)(start: RunProgress => QueryRun): Unit = {
     val budget = new RestartBudget(maxRestarts)
     var finished = false
     while (!finished) {
       val progress = new RunProgress
-      val query = start(progress)
+      val run = start(progress)
+      val query = run.query
       try {
         query.awaitTermination()
         finished = true
@@ -35,7 +38,7 @@ private[openlakeupsert] object PipelineRunner {
         case failure: StreamingQueryException =>
           val attempt = budget.next(failure, progress.hasCommittedBatch)
           log.warn(s"Restarting stream ${query.id} ($attempt/$maxRestarts)", failure)
-      }
+      } finally run.afterTermination()
     }
   }
 

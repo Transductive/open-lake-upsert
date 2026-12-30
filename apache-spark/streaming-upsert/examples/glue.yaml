@@ -5,6 +5,14 @@ spark:
   spark.sql.catalog.lake.io-impl: org.apache.iceberg.aws.s3.S3FileIO
   spark.sql.catalog.lake.warehouse: ${ICEBERG_WAREHOUSE}
 
+# Set enabled to true and supply LAKECURSOR_ENDPOINT on the driver to report progress.
+lakecursor:
+  enabled: false
+  endpoint: ${LAKECURSOR_ENDPOINT}
+  queryName: customer-upsert
+  dataset: raw.customer_events
+  reportCheckpoints: false
+
 source:
   table: lake.raw.customer_events
 stream:

@@ -46,6 +46,47 @@ batch, go through the same upsert logic. Existing sinks skip creation.
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
+### Optional Lakecursor reporting
+
+Omit `lakecursor` or set `enabled: false` to run without a listener. Disabled
+jobs skip the remaining Lakecursor settings and need no reporting environment
+variables. To enable reporting, add this top-level block to a Spark pipeline
+and set `LAKECURSOR_ENDPOINT` on the driver, for example to `http://lakecursor:7878`.
+
+```yaml
+lakecursor:
+  enabled: true
+  endpoint: ${LAKECURSOR_ENDPOINT}
+  queryName: customer-upsert
+  dataset: raw.customer_events
+  reportCheckpoints: false
+```
+
+Only `enabled: true` and `endpoint` are required. The [Glue example](apache-spark/streaming-upsert/examples/glue.yaml)
+includes the block switched off. To toggle it from the environment, use
+`enabled: ${LAKECURSOR_ENABLED}` and set that variable to `true` or `false`.
+
+- `queryName` names the Spark query and the Lakecursor consumer. It defaults
+  to the fully qualified sink name. Use a stable name unique among active queries.
+- `dataset` labels the Iceberg **source** in Lakecursor. It defaults to the fully
+  qualified source name. Use an alias to match other readers of that table.
+- `reportCheckpoints` defaults to `false`. Enable it for durable Spark checkpoints
+  to report the last fully processed source snapshot covered by a batch commit.
+  Spark owns the checkpoint. You can switch reporting on or off and resume from
+  the same location.
+
+The listener observes a single incremental Iceberg stream on the main branch.
+It reads snapshot metadata on the driver and sends progress, snapshot IDs and
+batch metrics in the background. It sends no row payloads. Delivery is best
+effort. A server outage can leave gaps in reporting while upserts continue.
+Each automatic restart creates a new reporting run with the same consumer name.
+
+For HTTP basic authentication, set `LAKECURSOR_BASIC_USER` and
+`LAKECURSOR_BASIC_PASSWORD_FILE` (or `LAKECURSOR_BASIC_PASSWORD`) in the driver
+environment. Keep credentials out of the endpoint URL. See the
+[Lakecursor reader guide](https://github.com/Transductive/lakecursor/blob/v0.0.2/apache-spark/apache-iceberg/v3.5/README.md#deployment)
+for proxy settings and the additional transport JAR required for gRPC.
+
 ### Type checks before sink DDL
 
 Column matching follows the Spark session's `spark.sql.caseSensitive` setting.
@@ -389,6 +430,12 @@ sbt microbatchUpsert/package
 
 Each directory also has its own `build.sbt`. Run `sbt package` there to build just
 that project's JAR under `target/scala-2.13/`.
+
+The Spark build downloads the pinned Lakecursor v0.0.2 source archive from
+`codeload.github.com` and checks its SHA-256 digest. It compiles the Java
+reader from Lakecursor's Spark 3.5 module against this project's Spark 4.1
+and Iceberg versions. The Spark JAR includes the reader even when reporting is
+off. HTTP(S) reporting needs no extra `--jars` argument. DuckDB builds separately.
 
 ## Run Spark
 

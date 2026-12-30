@@ -73,6 +73,29 @@ class ConfigSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](read("-1"))
   }
 
+  test("Lakecursor is opt-in and disabled jobs do not require reporting variables") {
+    val env = Map("ROOT" -> "/tmp")
+    val block = """lakecursor:
+                  |  endpoint: ${LAKECURSOR_ENDPOINT}
+                  |  enabled: ${OBSERVE}
+                  |  queryName: customer-upsert
+                  |  dataset: raw.customers
+                  |  reportCheckpoints: ${DURABLE}
+                  |""".stripMargin
+    assertEquals(Config.parse(yaml, env).lakecursor, Lakecursor())
+    assertEquals(Config.parse(block + yaml, env + ("OBSERVE" -> "false")).lakecursor, Lakecursor())
+    val enabled = env ++ Map("OBSERVE" -> "true", "LAKECURSOR_ENDPOINT" -> "http://localhost:7878", "DURABLE" -> "true")
+    assertEquals(Config.parse(block + yaml, enabled).lakecursor,
+      Lakecursor(true, "http://localhost:7878", Some("customer-upsert"), Some("raw.customers"), true))
+    val simple = Config.parse(yaml + "lakecursor: {enabled: true, endpoint: lakecursor}\n", env)
+    assertEquals(simple.lakecursor, Lakecursor(enabled = true, endpoint = "lakecursor"))
+    intercept[IllegalArgumentException](Config.parse(block + yaml, env + ("OBSERVE" -> "true")))
+    Seq("enabled: true", "enabled: sometimes", "enabled: true, endpoint: lakecursor, dataset: ''",
+        "enabled: true, endpoint: lakecursor, queryName: ''").foreach { fields =>
+      intercept[IllegalArgumentException](Config.parse(yaml + s"lakecursor: {$fields}\n", env))
+    }
+  }
+
   test("dedupe cache defaults to the sink mode and accepts boolean and environment overrides") {
     val env = Map("ROOT" -> "/tmp", "CACHE" -> "false")
     def read(value: String) = Config.parse(yaml + s"dedupe: {cache: $value}\n", env).dedupe.cache

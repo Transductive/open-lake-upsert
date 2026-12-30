@@ -7,10 +7,12 @@ import java.util.regex.Matcher
 import com.fasterxml.jackson.core.{JsonParser, JsonToken}
 import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
+import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.databind.util.TokenBuffer
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 
+import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 case class Source(table: String, options: Map[String, String] = Map.empty)
@@ -45,6 +47,13 @@ case class Dedupe(
     @JsonDeserialize(contentAs = classOf[java.lang.Boolean]) cache: Option[Boolean] = None
 )
 case class SoftDelete(column: String, values: Seq[String] = Seq("true"))
+case class Lakecursor(
+    enabled: Boolean = false,
+    endpoint: String = "",
+    queryName: Option[String] = None,
+    dataset: Option[String] = None,
+    reportCheckpoints: Boolean = false
+)
 case class Merge(
     primaryKeys: Seq[String] = Seq.empty,
     orderBy: Seq[String] = Seq.empty,
@@ -58,7 +67,8 @@ case class Config(
     sink: Sink = Sink(),
     dedupe: Dedupe = Dedupe(),
     spark: Map[String, String] = Map.empty,
-    engine: String = "spark"
+    engine: String = "spark",
+    lakecursor: Lakecursor = Lakecursor()
 ) {
   def orderBy: Seq[String] =
     if (merge.orderBy.nonEmpty) merge.orderBy else dedupe.orderBy
@@ -69,6 +79,12 @@ case class Config(
     require(stream != null && nonBlank(stream.checkpoint), "stream.checkpoint is required")
     require(nonBlank(stream.trigger), "stream.trigger must be a duration or availableNow")
     require(stream.maxRestarts >= 0, "stream.maxRestarts must be non-negative")
+    if (lakecursor.enabled) {
+      require(engine == "spark", "lakecursor is supported only by the Spark pipeline")
+      require(nonBlank(lakecursor.endpoint), "lakecursor.endpoint is required when enabled")
+      require(lakecursor.queryName.forall(nonBlank), "lakecursor.queryName must be non-empty")
+      require(lakecursor.dataset.forall(nonBlank), "lakecursor.dataset must be non-empty")
+    }
     require(merge != null, "merge is required")
     require(merge.primaryKeys.nonEmpty || merge.sql.isDefined, "Provide merge.primaryKeys or merge.sql")
     require(sink.table.forall(nonBlank), "sink.table must be non-empty")
@@ -134,6 +150,21 @@ object Config {
       Matcher.quoteReplacement(value)
     })
 
+    // Resolve the switch first, independent of key order. Disabled jobs need no reporting environment.
+    def readLakecursor(parser: JsonParser): ObjectNode = {
+      val settings = mapper.readerFor(classOf[ObjectNode]).without(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .readValue[ObjectNode](parser)
+      val enabled = expand(settings.path("enabled").asText("false")).toBooleanOption.getOrElse {
+        throw new IllegalArgumentException("lakecursor.enabled must be true or false")
+      }
+      if (!enabled) return mapper.createObjectNode()
+      settings.put("enabled", true)
+      settings.propertyStream().iterator().asScala.foreach { field =>
+        if (field.getValue.isTextual) settings.put(field.getKey, expand(field.getValue.asText()))
+      }
+      settings
+    }
+
     val config = Using.Manager { use =>
       val parser = use(mapper.getFactory.createParser(yaml))
       val tokens = use(new TokenBuffer(parser))
@@ -146,7 +177,9 @@ object Config {
           "merge.softDelete.values must be a list. Omit it to use [true]")
         // YAML still exposes the original text here, before YES becomes true or 001 becomes 1.
         val marker = context.inArray && context.getParent.pathAsPointer().toString == markerPath
-        if (token == JsonToken.VALUE_STRING || (marker && token.isScalarValue && token != JsonToken.VALUE_NULL))
+        if (token == JsonToken.START_OBJECT && context.pathAsPointer().toString == "/lakecursor") {
+          tokens.writeTree(readLakecursor(parser))
+        } else if (token == JsonToken.VALUE_STRING || (marker && token.isScalarValue && token != JsonToken.VALUE_NULL))
           tokens.writeString(expand(parser.getText))
         else tokens.copyCurrentEvent(parser)
       }

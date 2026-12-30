@@ -25,11 +25,11 @@ object SparkUpsert {
   }
 
   def start(spark: SparkSession, config: Config): StreamingQuery =
-    start(spark, config, new PipelineRunner.RunProgress)
+    start(spark, config, new PipelineRunner.RunProgress).query
 
   // The parser consults the thread's active SQLConf. Scope it to the same session
   // that will execute the generated DDL, including when callers use newSession().
-  private def start(spark: SparkSession, config: Config, progress: PipelineRunner.RunProgress): StreamingQuery = spark.withActive {
+  private def start(spark: SparkSession, config: Config, progress: PipelineRunner.RunProgress): PipelineRunner.QueryRun = spark.withActive {
     config.validate()
     val mapping = SqlValidation.validate(spark, config)
     val source = IcebergTables.resolve(spark, config.source.table)
@@ -45,6 +45,7 @@ object SparkUpsert {
     require(DataType.equalsIgnoreNullability(input.schema, schema),
       "Stream projection differs from the refreshed source schema")
     val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
+    val reporting = LakecursorReporting.settings(config.lakecursor, source, sink)
     val columns = input.columns.toSeq
     val resolved = mapping.resolveSource(config, columns)
     val writer = new BatchWriter(resolved, input.schema, sink.sql, mapping)
@@ -52,7 +53,7 @@ object SparkUpsert {
     val sinkId = IcebergTables.prepare(spark, resolved, source, initial, sink, projected, mapping, target =>
       writer.verify(spark, input.schema, sink, target))
 
-    input.writeStream
+    val stream = input.writeStream
       .trigger(trigger)
       .option("checkpointLocation", config.stream.checkpoint)
       .foreachBatch { (batch: DataFrame, batchId: Long) =>
@@ -67,7 +68,10 @@ object SparkUpsert {
           }
         }
       }
-      .start()
+    reporting match {
+      case Some(settings) => LakecursorReporting.start(spark, settings, stream)
+      case None => PipelineRunner.QueryRun(stream.start())
+    }
   }
 
   private[openlakeupsert] def validateProjection(expected: SourceProjection, current: SourceProjection, evolve: Boolean): Unit = {
