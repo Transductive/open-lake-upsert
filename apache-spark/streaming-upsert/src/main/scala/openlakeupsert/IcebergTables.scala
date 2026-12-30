@@ -1,10 +1,12 @@
 package openlakeupsert
 
-import org.apache.iceberg.{PartitionSpec, Schema, TableProperties}
+import org.apache.iceberg.{PartitionSpec, Schema, SortOrder, Table, TableProperties, Transaction}
+import org.apache.iceberg.catalog.Catalog
 import org.apache.iceberg.exceptions.AlreadyExistsException
-import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
+import org.apache.iceberg.spark.{ExtendedParser, Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.catalyst.plans.logical.CreateTable
+import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, TimestampNTZType, TimestampType}
 import org.slf4j.LoggerFactory
 
@@ -25,8 +27,8 @@ private[openlakeupsert] object IcebergTables {
     TableRef(resolved.catalog().name(), resolved.identifier())
   }
 
-  def prepare(spark: SparkSession, config: Config, source: TableRef, schema: Schema): TableRef = {
-    val sink = config.sink.table.map(resolve(spark, _)).getOrElse(source.defaultSink)
+  def prepare(spark: SparkSession, config: Config, source: TableRef, schema: Schema,
+              sink: TableRef, verify: Table => Unit): Unit = {
     require(!source.sql.equalsIgnoreCase(sink.sql), "Source and sink must be different tables")
 
     val fields = SparkSchemaUtil.convert(schema)
@@ -45,52 +47,101 @@ private[openlakeupsert] object IcebergTables {
     }
 
     val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration)
+
+    def validateTarget(staged: Transaction): Unit = {
+      val existing = SparkSchemaUtil.convert(staged.table().schema())
+      val missingKeys = merge.primaryKeys.filterNot(existing.fieldNames.contains)
+      require(missingKeys.isEmpty, s"Missing primary key columns in ${sink.sql}: ${missingKeys.mkString(", ")}")
+      val required = if (merge.sql.isDefined) merge.primaryKeys else fields.fieldNames.toSeq
+      required.filter(existing.fieldNames.contains).foreach { name =>
+        require(DataType.equalsIgnoreNullability(fields(name).dataType, existing(name).dataType),
+          s"Incompatible column '$name' in ${sink.sql}")
+      }
+      val missing = required.filterNot(existing.fieldNames.contains)
+      require(missing.isEmpty || config.sink.evolveSchema,
+        s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
+      if (config.sink.evolveSchema) {
+        val additions = schema.columns().asScala.filterNot(field => existing.fieldNames.contains(field.name()))
+        if (additions.nonEmpty) {
+          val update = staged.updateSchema()
+          additions.foreach(field => update.addColumn(null, field.name(), field.`type`(), field.doc()))
+          update.commit()
+        }
+      }
+      SqlValidation.checking(s"dedupe / MERGE for ${sink.sql}")(verify(staged.table()))
+    }
+
     if (!spark.catalog.tableExists(sink.sql)) {
-      checkpoint.beforeCreate(sink.sql)
-      // Pass both settings in the create request to preserve a concurrent creator's choices.
-      val properties = Seq(
-        config.sink.icebergFormatVersion.map(TableProperties.FORMAT_VERSION -> _),
-        config.sink.icebergMergeMode.map(TableProperties.MERGE_MODE -> _)
-      ).flatten.toMap
-      config.sink.createSql match {
-        case Some(ddl) =>
-          if (properties.nonEmpty) {
-            log.warn(s"sink.createSql takes precedence. Set ${properties.keys.mkString(", ")} in the DDL's TBLPROPERTIES.")
-          }
-          spark.sql(ddl.replace("{{sink}}", sink.sql).replace("{{source}}", source.sql))
-        case None =>
-          val catalog = Spark3Util.loadIcebergCatalog(spark, sink.catalog)
-          val identifier = Spark3Util.identifierToTableIdentifier(sink.id)
-          try catalog.createTable(identifier, schema, PartitionSpec.unpartitioned(), properties.asJava)
-          catch {
-            // Another writer may have created the table after the existence check.
-            case _: AlreadyExistsException => ()
-          }
+      try {
+        val create = newTable(spark, config.sink, source, schema, sink).createTransaction()
+        validateTarget(create)
+        checkpoint.beforeCreate(sink.sql)
+        create.commitTransaction()
+        checkpoint.bind(sink.sql, Spark3Util.loadIcebergTable(spark, sink.sql).uuid())
+        return
+      } catch {
+        // A concurrent creator won. Check its schema and leave its layout alone.
+        case _: AlreadyExistsException => ()
       }
     }
 
     val target = Spark3Util.loadIcebergTable(spark, sink.sql)
     target.refresh()
-    val existing = SparkSchemaUtil.convert(target.schema())
-    val missingKeys = merge.primaryKeys.filterNot(existing.fieldNames.contains)
-    require(missingKeys.isEmpty, s"Missing primary key columns in ${sink.sql}: ${missingKeys.mkString(", ")}")
-    val required = if (merge.sql.isDefined) merge.primaryKeys else fields.fieldNames.toSeq
-    required.filter(existing.fieldNames.contains).foreach { name =>
-      require(DataType.equalsIgnoreNullability(fields(name).dataType, existing(name).dataType),
-        s"Incompatible column '$name' in ${sink.sql}")
-    }
-
-    val additions = schema.columns().asScala.filterNot(field => existing.fieldNames.contains(field.name()))
-    val missing = required.filterNot(existing.fieldNames.contains)
-    require(missing.isEmpty || config.sink.evolveSchema,
-      s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
+    val change = target.newTransaction()
+    validateTarget(change)
     checkpoint.bind(sink.sql, target.uuid())
-    if (config.sink.evolveSchema && additions.nonEmpty) {
-      val update = target.updateSchema()
-      additions.foreach(field => update.addColumn(null, field.name(), field.`type`(), field.doc()))
-      update.commit()
+    if (!target.schema().sameSchema(change.table().schema())) {
+      change.commitTransaction()
       spark.catalog.refreshTable(sink.sql)
     }
-    sink
+  }
+
+  private def newTable(spark: SparkSession, options: Sink, source: TableRef,
+                       schema: Schema, sink: TableRef): Catalog.TableBuilder = {
+    val catalog = Spark3Util.loadIcebergCatalog(spark, sink.catalog)
+    val identifier = Spark3Util.identifierToTableIdentifier(sink.id)
+    val properties = Seq(
+      options.icebergFormatVersion.map(TableProperties.FORMAT_VERSION -> _),
+      options.icebergMergeMode.map(TableProperties.MERGE_MODE -> _)
+    ).flatten.toMap
+
+    def builder(fields: Schema, partitions: PartitionSpec): Catalog.TableBuilder = {
+      val table = catalog.buildTable(identifier, fields).withPartitionSpec(partitions)
+      if (options.sortOrder.nonEmpty) {
+        val order = SqlValidation.checking("sink.sortOrder") {
+          val sort = SortOrder.builderFor(fields)
+          ExtendedParser.parseSortOrder(spark, options.sortOrder.mkString(", ")).asScala.foreach { field =>
+            sort.sortBy(field.term(), field.direction(), field.nullOrder())
+          }
+          sort.build()
+        }
+        table.withSortOrder(order)
+      } else table
+    }
+
+    options.createSql match {
+      case Some(ddl) =>
+        if (properties.nonEmpty || options.partitionBy.nonEmpty) {
+          log.warn("sink.createSql controls PARTITIONED BY, format-version and write.merge.mode")
+        }
+        val create = SqlValidation.analyzeCreate(spark, ddl, source, sink)
+        val fields = SparkSchemaUtil.convert(create.schema())
+        val props = create.properties()
+        builder(fields, Spark3Util.toPartitionSpec(fields, create.partitions()))
+          .withLocation(props.get(TableCatalog.PROP_LOCATION))
+          .withProperties(Spark3Util.rebuildCreateProperties(props))
+      case None =>
+        val partitions = if (options.partitionBy.isEmpty) PartitionSpec.unpartitioned()
+        else SqlValidation.checking("sink.partitionBy") {
+          val clause = options.partitionBy.mkString(", ")
+          val plan = spark.sessionState.sqlParser.parsePlan(
+            s"CREATE TABLE layout USING iceberg PARTITIONED BY ($clause)")
+          plan match {
+            case create: CreateTable => Spark3Util.toPartitionSpec(schema, create.partitioning.toArray)
+            case _ => throw new IllegalArgumentException("Expected Iceberg partition expressions")
+          }
+        }
+        builder(schema, partitions).withProperties(properties.asJava)
+    }
   }
 }

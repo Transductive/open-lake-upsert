@@ -33,33 +33,36 @@ merge:
 
 The job reads the source schema from Iceberg, validates the configured column names and
 creates `lake.raw.customers_streaming_upsert` in the same namespace if missing.
-The new table starts empty and unpartitioned. The stream populates it from append snapshots.
+By default the new table starts empty, unpartitioned and unsorted. It copies the
+source schema only. The stream populates it from append snapshots.
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
-### Choose the Iceberg format version and merge mode for a new sink
+### Configure a new Iceberg sink
 
 ```yaml
 sink:
   table: lake.curated.customers
   formatVersion: 3
   mergeMode: merge-on-read
+  partitionBy: ["bucket(16, customer_id)"]
+  sortOrder: ["customer_id ASC", "event_time DESC NULLS LAST"]
   evolveSchema: true
 ```
 
-Both settings are optional and independent. The job sends them only when it
-creates a missing sink. Omit either setting to use the catalog's default.
+Format, merge mode, partitioning and write order are independent creation options.
+Existing sinks keep all four settings across restarts and schema evolution.
+Omit the format or merge mode to use the catalog's default.
 
 | YAML setting | Accepted values | Iceberg setting | Iceberg 1.12.0 default |
 | --- | --- | --- | --- |
 | `sink.formatVersion` | `2` or `3` (also `v2`, `v3`) | `format-version` | [2](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/TableMetadata.java#L54-L72) |
 | `sink.mergeMode` | `copy-on-write` or `merge-on-read` (also `CoW`, `MoR`) | `write.merge.mode` | [copy-on-write](https://iceberg.apache.org/docs/latest/configuration/#write-properties) |
 
-The job copies the source schema. The sink's format version is independent of
-the source's version. Existing sinks keep their format and merge mode across
-restarts and schema evolution. If you supply `sink.createSql`, the DDL takes
-precedence. Specify the settings there with
-`TBLPROPERTIES ('format-version' = '3', 'write.merge.mode' = 'merge-on-read')`.
+`sink.partitionBy` takes Spark Iceberg partition expressions such as `tenant_id`,
+`days(event_time)` or `bucket(16, customer_id)`. Quote expressions containing
+commas in YAML lists. `sink.sortOrder` specifies Iceberg's write order. It has
+no effect on the event ordering used for de-duplication or late arrivals.
 
 For a Glue or REST sink queried from Snowflake, use Parquet data files.
 CoW rewrites affected data files. MoR uses position deletes on Iceberg v2
@@ -68,6 +71,37 @@ tables](https://docs.snowflake.com/en/user-guide/tables-iceberg#considerations-a
 and excludes equality deletes. With MoR, schedule [table maintenance](https://docs.snowflake.com/en/user-guide/tables-iceberg-manage#use-row-level-deletes)
 to keep delete files from accumulating. If Snowflake also writes to the table,
 check [how Snowflake synchronizes write modes](https://docs.snowflake.com/en/user-guide/tables-iceberg-manage#write-mode-property-synchronization).
+
+### Supply a full Iceberg CREATE TABLE
+
+```yaml
+sink:
+  table: lake.curated.customers
+  createSql: |
+    CREATE TABLE IF NOT EXISTS {{sink}} (
+      customer_id BIGINT, name STRING, event_time TIMESTAMP,
+      event_seq BIGINT, is_deleted BOOLEAN
+    ) USING iceberg
+    PARTITIONED BY (bucket(16, customer_id))
+    TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')
+  sortOrder: ["customer_id ASC", "event_time DESC NULLS LAST"]
+```
+
+For a missing sink, supply one `CREATE TABLE` with an explicit schema, the
+`{{sink}}` target and `USING iceberg`. The DDL controls the columns, partitioning,
+location and table properties. It overrides `sink.partitionBy`, `sink.formatVersion`
+and `sink.mergeMode`. Use `sink.sortOrder` alongside the DDL to set the write order
+in the same Iceberg creation transaction. The job rejects scripts, replacement
+commands and `CREATE TABLE AS SELECT`. Existing sinks skip the DDL entirely.
+
+At startup Spark checks the configured keys and types, resolves the de-dupe SQL
+on an empty batch with the source schema, then analyzes the actual `MERGE` against
+that result and the proposed sink. A missing field or incompatible assignment
+fails before the table is published or the checkpoint changes. Existing sinks
+use the same checks against their current schema and any opt-in additions.
+This checks SQL and schema compatibility. Row values, uniqueness after custom
+de-duplication and the behavior of custom conditions still depend on the data.
+See the [complete custom SQL example](apache-spark/streaming-upsert/examples/custom.yaml).
 
 ### Inspect the SQL for a batch
 

@@ -103,6 +103,99 @@ class SparkUpsertSuite extends munit.FunSuite {
     SqlValidation.validate(spark, config.copy(merge = Merge(sql = Some(valid))))
   }
 
+  test("only one Iceberg CREATE targeting the sink can supply its definition") {
+    val target = "lake.raw.invalid_create"
+    val progress = dir.resolve("invalid_create")
+    Seq(
+      "DROP TABLE IF EXISTS {{sink}}",
+      "CREATE TABLE lake.raw.wrong_table (id INT) USING iceberg -- {{sink}}",
+      "CREATE TABLE {{sink}} (id INT) USING parquet",
+      "CREATE TABLE {{sink}} USING iceberg AS SELECT * FROM {{source}}",
+      "CREATE TABLE {{sink}} (id INT) USING iceberg; SELECT 1"
+    ).foreach { statement =>
+      val job = config.copy(stream = Stream(progress.toString, "availableNow"),
+        sink = Sink(Some(target), Some(statement)))
+      val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+      assert(error.getMessage.contains("sink.createSql"), error.getMessage)
+    }
+    assert(!spark.catalog.tableExists(target))
+    assert(!spark.catalog.tableExists("lake.raw.wrong_table"))
+    assert(!Files.exists(progress))
+  }
+
+  test("verify the full dedupe and MERGE against a proposed sink before creating it or resetting progress") {
+    val target = "lake.raw.invalid_contract"
+    val progress = Files.createDirectory(dir.resolve("invalid_contract"))
+    val binding = Files.writeString(progress.resolve("_open_lake_upsert_sink"), "keep")
+    def ddl(columns: String) = Sink(Some(target), Some(s"CREATE TABLE {{sink}} ($columns) USING iceberg"))
+    val job = config.copy(stream = Stream(progress.toString, "availableNow", dropCheckpointWhenSinkRecreated = true),
+      sink = ddl("id INT, latest BIGINT"),
+      dedupe = Dedupe(sql = Some("SELECT id, max(seq) AS latest FROM {{batch}} GROUP BY id")),
+      merge = Merge(primaryKeys = Seq("id"), sql = Some(
+        """MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id
+          |WHEN MATCHED AND s.latest > t.latest THEN UPDATE SET latest = s.latest
+          |WHEN NOT MATCHED THEN INSERT (id, latest) VALUES (s.id, s.latest)""".stripMargin)))
+    def invalid(bad: Config, message: String): Unit = {
+      val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, bad))
+      assert(error.getMessage.contains(message), error.getMessage)
+      assert(!spark.catalog.tableExists(target))
+      assertEquals(Files.readString(binding), "keep")
+      assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
+    }
+    invalid(job.copy(sink = ddl("latest BIGINT")), "Missing primary key")
+    invalid(job.copy(sink = ddl("id STRING, latest BIGINT")), "Incompatible column")
+    invalid(job.copy(sink = ddl("id INT, other BIGINT")), "latest")
+    invalid(job.copy(dedupe = Dedupe(sql = Some("SELECT id, missing FROM {{batch}}"))), "missing")
+    invalid(job.copy(dedupe = Dedupe(sql = Some("SELECT id, seq FROM {{batch}}"))), "latest")
+    invalid(job.copy(dedupe = Dedupe(sql = Some("SELECT id, name AS latest FROM {{batch}}"))), "latest")
+    invalid(job.copy(merge = config.merge, dedupe = Dedupe()), "tenant")
+    invalid(job.copy(merge = config.merge, sink = ddl("tenant INT, id INT").copy(evolveSchema = true),
+      dedupe = Dedupe(sql = Some("SELECT * EXCEPT (name) FROM {{batch}}"))), "name")
+    invalid(job.copy(sink = job.sink.copy(sortOrder = Seq("no_such_column DESC"))), "sink.sortOrder")
+    invalid(job.copy(sink = Sink(Some(target), partitionBy = Seq("days(missing)"))), "sink.partitionBy")
+  }
+
+  test("a rejected MERGE leaves pending additions and an existing sink untouched") {
+    val target = "lake.raw.pending_additions"
+    val progress = dir.resolve("pending_additions")
+    spark.sql(s"CREATE TABLE $target (id INT, tenant INT) USING iceberg")
+    val job = config.copy(stream = Stream(progress.toString, "availableNow"),
+      sink = Sink(Some(target), evolveSchema = true),
+      dedupe = Dedupe(sql = Some("SELECT * EXCEPT (event_time) FROM {{batch}}")))
+    val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+    assert(error.getMessage.contains("event_time"), error.getMessage)
+    spark.catalog.refreshTable(target)
+    assertEquals(spark.table(target).columns.toList, List("id", "tenant"))
+    assert(!Files.exists(progress))
+  }
+
+  test("schema-copy layout is creation-only and independent of source partitioning") {
+    val events = "lake.raw.layout_events"
+    val target = events + "_streaming_upsert"
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg PARTITIONED BY (id)")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    val job = config.copy(source = Source(events), stream = Stream(dir.resolve("layout").toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq")), sink = Sink(partitionBy = Seq("bucket(8, id)"),
+        sortOrder = Seq("id ASC", "seq DESC NULLS LAST"), evolveSchema = true))
+    def checkLayout(): Unit = {
+      val table = Spark3Util.loadIcebergTable(spark, target)
+      assertEquals(table.spec().fields().get(0).transform().toString, "bucket[8]")
+      val order = table.sortOrder().fields()
+      assertEquals(order.size(), 2)
+      assertEquals(order.get(0).sourceId(), table.schema().findField("id").fieldId())
+      assertEquals(order.get(1).sourceId(), table.schema().findField("seq").fieldId())
+      assertEquals(order.get(1).direction(), org.apache.iceberg.SortDirection.DESC)
+      assertEquals(order.get(1).nullOrder(), org.apache.iceberg.NullOrder.NULLS_LAST)
+    }
+    drain(job)
+    checkLayout()
+    spark.sql(s"ALTER TABLE $events ADD COLUMN label STRING")
+    spark.sql(s"INSERT INTO $events VALUES (1, 2, 'Alicia')")
+    drain(job.copy(sink = job.sink.copy(partitionBy = Seq("id"), sortOrder = Seq("seq ASC"))))
+    checkLayout()
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 2L, "Alicia")))
+  }
+
   test("auto-created sinks keep their format and merge mode on restart with schema evolution") {
     for ((name, mode, version) <- Seq(
       ("cow", Some("copy-on-write"), None),
@@ -150,17 +243,25 @@ class SparkUpsertSuite extends munit.FunSuite {
   test("custom sink DDL controls its own format version and merge mode") {
     val events = "lake.raw.events_v3"
     val target = "lake.raw.custom_v3"
-    val ddl = """CREATE TABLE {{sink}} (id INT, seq BIGINT) USING iceberg
-                |TBLPROPERTIES ('format-version'='3', 'write.merge.mode'='merge-on-read')""".stripMargin
+    val ddl = """CREATE TABLE IF NOT EXISTS {{sink}} (id INT, seq BIGINT) USING iceberg
+                |PARTITIONED BY (bucket(4, id))
+                |COMMENT 'customer state'
+                |TBLPROPERTIES ('format-version'='3', 'write.merge.mode'='merge-on-read', 'purpose'='curated')""".stripMargin
     val job = config.copy(source = Source(events), stream = Stream(dir.resolve("v3").toString, "availableNow"),
-      sink = Sink(Some(target), Some(ddl), mergeMode = Some("CoW"), formatVersion = Some("2")),
+      sink = Sink(Some(target), Some(ddl), mergeMode = Some("CoW"), formatVersion = Some("2"),
+        partitionBy = Seq("id"), sortOrder = Seq("seq DESC")),
       merge = Merge(Seq("id"), Seq("seq")))
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
     spark.sql(s"INSERT INTO $events VALUES (1, 1), (2, 1)")
     drain(job)
     spark.sql(s"INSERT INTO $events VALUES (1, 2)")
-    drain(job)
-    assertEquals(TableUtil.formatVersion(Spark3Util.loadIcebergTable(spark, target)), 3)
+    drain(job.copy(sink = job.sink.copy(createSql = Some("unused {{sink}}"), sortOrder = Seq("id ASC"))))
+    val table = Spark3Util.loadIcebergTable(spark, target)
+    assertEquals(TableUtil.formatVersion(table), 3)
+    assertEquals(table.properties().get("purpose"), "curated")
+    assertEquals(table.properties().get("comment"), "customer state")
+    assertEquals(table.spec().fields().get(0).transform().toString, "bucket[4]")
+    assertEquals(table.sortOrder().fields().get(0).direction(), org.apache.iceberg.SortDirection.DESC)
     val deletes = spark.sql(s"SELECT content, file_format FROM $target.files WHERE content <> 0").collect()
     assert(deletes.nonEmpty && deletes.forall(row => row.getInt(0) == 1 && row.getString(1) == "PUFFIN"))
     assertEquals(spark.table(target).orderBy("id").collect().toList, List(Row(1, 2L), Row(2, 1L)))

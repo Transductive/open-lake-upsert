@@ -23,7 +23,9 @@ case class Sink(
     createSql: Option[String] = None,
     evolveSchema: Boolean = false,
     mergeMode: Option[String] = None,
-    formatVersion: Option[String] = None
+    formatVersion: Option[String] = None,
+    partitionBy: Seq[String] = Seq.empty,
+    sortOrder: Seq[String] = Seq.empty
 ) {
   def icebergFormatVersion: Option[String] =
     formatVersion.map(_.trim.toLowerCase(Locale.ROOT).stripPrefix("v"))
@@ -69,6 +71,8 @@ case class Config(
     require(sink.icebergMergeMode.forall(Set("copy-on-write", "merge-on-read")),
       "sink.mergeMode must be copy-on-write (CoW) or merge-on-read (MoR)")
     require(sink.icebergFormatVersion.forall(Set("2", "3")), "sink.formatVersion must be 2 or 3")
+    require(sink.partitionBy.forall(nonBlank), "sink.partitionBy requires partition expressions")
+    require(sink.sortOrder.forall(nonBlank), "sink.sortOrder requires sort expressions")
 
     def columns(name: String, names: Seq[String]): Unit = {
       require(names.forall(nonBlank) && names.distinct == names, s"$name must contain distinct column names")

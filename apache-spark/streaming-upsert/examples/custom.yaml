@@ -7,11 +7,13 @@ stream:
 
 sink:
   table: lake.curated.customer_state
+  sortOrder: ["customer_id ASC", "event_seq DESC NULLS LAST"]
   createSql: |
     CREATE TABLE IF NOT EXISTS {{sink}} (
       customer_id BIGINT, name STRING, event_seq BIGINT, is_deleted BOOLEAN
     ) USING iceberg
     PARTITIONED BY (bucket(16, customer_id))
+    TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')
 
 dedupe:
   sql: |

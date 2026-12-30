@@ -13,9 +13,13 @@ class ConfigSuite extends munit.FunSuite {
     assertEquals(glue.merge.primaryKeys, Seq("tenant_id", "customer_id"))
     assertEquals(glue.sink.icebergMergeMode, Some("copy-on-write"))
     assertEquals(glue.sink.icebergFormatVersion, Some("2"))
+    assertEquals(glue.sink.partitionBy, Seq("bucket(16, customer_id)"))
+    assertEquals(glue.sink.sortOrder, Seq("tenant_id ASC", "customer_id ASC"))
     assertEquals(rest.sink.icebergMergeMode, None)
     assertEquals(rest.sink.icebergFormatVersion, None)
-    assert(read("custom").merge.sql.isDefined)
+    val custom = read("custom")
+    assert(custom.merge.sql.isDefined && custom.sink.createSql.isDefined)
+    assertEquals(custom.sink.sortOrder, Seq("customer_id ASC", "event_seq DESC NULLS LAST"))
   }
 
   private val yaml = """

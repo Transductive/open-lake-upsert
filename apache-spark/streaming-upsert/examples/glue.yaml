@@ -13,9 +13,11 @@ stream:
   trigger: 1 minute
 sink:
   table: lake.curated.customers
-  # These two settings apply only when the job creates the sink.
+  # Format, merge mode and physical layout apply only when creating the sink.
   formatVersion: 2
   mergeMode: copy-on-write
+  partitionBy: ["bucket(16, customer_id)"]
+  sortOrder: ["tenant_id ASC", "customer_id ASC"]
   evolveSchema: true
 merge:
   primaryKeys: [tenant_id, customer_id]
