@@ -58,6 +58,28 @@ class ConfigSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](job.copy(dedupe = Dedupe(orderBy = Seq("id"))).validate())
   }
 
+  test("a generated MERGE requires ordering even with custom dedupe SQL") {
+    val job = Config(Source("lake.raw.events"), Stream("/tmp/job"), Merge(Seq("id")),
+      dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")))
+    val error = intercept[IllegalArgumentException](job.validate())
+    assert(error.getMessage.contains("merge.orderBy"))
+    intercept[IllegalArgumentException](BatchSql.generate(job, Seq("id", "seq"), "lake.raw.state"))
+    intercept[IllegalArgumentException](job.copy(merge = Merge(Seq("id"), Seq("id"))).validate())
+    job.copy(merge = Merge(Seq("id"), Seq("seq"))).validate()
+  }
+
+  test("sink uniqueness is opt-in and requires explicit keys even with custom SQL") {
+    val env = Map("ROOT" -> "/tmp")
+    assert(!Config.parse(yaml, env).sink.validateKeyUniqueness)
+    val checked = Config.parse(yaml + "sink: {validateKeyUniqueness: true}\n", env)
+    assert(checked.sink.validateKeyUniqueness)
+    val keyless = checked.copy(dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")),
+      merge = Merge(sql = Some("MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *")))
+    val error = intercept[IllegalArgumentException](keyless.validate())
+    assert(error.getMessage.contains("sink.validateKeyUniqueness requires merge.primaryKeys"))
+    keyless.copy(sink = Sink()).validate()
+  }
+
   test("an explicit ordering is required for soft deletes even with custom dedupe SQL") {
     val merge = Merge(Seq("id"), softDelete = Some(SoftDelete("deleted")))
     val job = Config(Source("lake.raw.events"), Stream("/tmp/job"), merge,

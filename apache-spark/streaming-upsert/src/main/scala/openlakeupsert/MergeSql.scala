@@ -8,7 +8,7 @@ private[openlakeupsert] object MergeSql {
     val on = merge.primaryKeys.map(quote).map(key => s"t.$key = s.$key").mkString("\n  AND ")
     val order = config.orderBy.map(quote)
     def version(alias: String): String = order.map(name => s"$alias.$name").mkString("STRUCT(", ", ", ")")
-    val newer = if (order.isEmpty) "" else s"\n  AND ${version("s")} > ${version("t")}"
+    val newer = s"\n  AND ${version("s")} > ${version("t")}"
 
     // A delete can advance the version while the stored payload is newer than any active row in this batch.
     val markerFields = config.orderBy ++ merge.softDelete.map(_.column)

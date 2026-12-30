@@ -15,6 +15,7 @@ object BatchSql {
       inputView: String = "raw_batch",
       outputView: String = "deduped_batch"
   ): BatchSql = {
+    config.validate()
     // Keep helper names readable without shadowing a source column.
     var prefix = "__olu_"
     while (columns.exists(_.regionMatches(true, 0, prefix, 0, prefix.length))) prefix += "_"

@@ -176,12 +176,19 @@ Spark submit configuration. For S3 checkpoints, use a cluster with the S3A conne
   Null keys fail the batch. Only the keys participate in the match.
 - Every upsert requires a deduplication strategy. Specify ordering columns for the
   built-in window or provide `dedupe.sql`. Setting `dedupe.enabled: false` fails validation.
-- `merge.orderBy` drives both the descending `row_number()` window and the generated
-  MERGE's strict lexicographic comparison. For `[event_time, event_seq]`, a later
-  timestamp wins, then a higher sequence breaks ties. `dedupe.orderBy` is an alias
-  for the built-in window. If both lists are set, they must be identical.
+- Every generated MERGE requires ordering fields. Set `merge.orderBy` to a sequence,
+  an event timestamp, or a list such as `[event_time, event_seq]`. The built-in
+  window uses the same order. A later timestamp wins, then a higher sequence
+  breaks ties. Exact ties within a batch are best effort unless soft deletes
+  are enabled. The MERGE only updates a row for a strictly newer version.
+  With the built-in window, `dedupe.orderBy` is an alias. If both lists are
+  set, they must be identical.
 - `sink.table` overrides the destination. `sink.createSql` overrides creation for a
   missing sink. It accepts `{{sink}}` and `{{source}}` as table references.
+- `sink.validateKeyUniqueness: true` checks the sink at each stream start, including
+  a schema restart. Startup stops if multiple rows share the same combination of
+  `merge.primaryKeys`. The check requires explicit keys and defaults to off because
+  it can scan the entire sink. It does not change existing rows.
 - `sink.evolveSchema: true` adds missing top-level columns as optional fields.
   The CLI restarts from the same checkpoint when new columns appear during streaming.
   Spark logs the interrupted batch before retrying with the updated schema.
@@ -189,8 +196,9 @@ Spark submit configuration. For S3 checkpoints, use a cluster with the S3A conne
 - [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml) can replace either step.
   `dedupe.sql` must query `{{batch}}` and return at most one row per key. The job checks
   this when keys are configured. A custom query owns the winner selection and payload
-  projection. For a generated merge, preserve source column names and use
-  `merge.orderBy` to guard against late events across batches.
+  projection. When using `dedupe.sql` with a generated MERGE, preserve the source
+  column names and set `merge.orderBy` explicitly. Ordering inside the query
+  only applies to that batch.
 - Spark parses custom SQL before creating the sink or starting the stream.
   `merge.sql` must be one `MERGE INTO {{sink}}` using the deduplicated `{{batch}}`.
   The statement owns ordering and deletion rules. Use `dedupe.orderBy` with configured

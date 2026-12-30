@@ -73,6 +73,12 @@ private[openlakeupsert] object IcebergTables {
     val missing = required.filterNot(existing.fieldNames.contains)
     require(missing.isEmpty || config.sink.evolveSchema,
       s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
+    if (config.sink.validateKeyUniqueness) {
+      val keys = merge.primaryKeys.map(MergeSql.quote).mkString(", ")
+      val duplicates = spark.sql(
+        s"SELECT 1 FROM ${sink.sql} GROUP BY $keys HAVING COUNT(*) > 1 LIMIT 1")
+      require(duplicates.isEmpty, s"Duplicate primary keys in ${sink.sql} for ($keys). Resolve duplicates before starting")
+    }
     checkpoint.bind(sink.sql, target.uuid())
     if (config.sink.evolveSchema && additions.nonEmpty) {
       val update = target.updateSchema()

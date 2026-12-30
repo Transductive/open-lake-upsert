@@ -20,7 +20,8 @@ case class Stream(
 case class Sink(
     table: Option[String] = None,
     createSql: Option[String] = None,
-    evolveSchema: Boolean = false
+    evolveSchema: Boolean = false,
+    validateKeyUniqueness: Boolean = false
 )
 case class Dedupe(
     enabled: Boolean = true,
@@ -54,6 +55,8 @@ case class Config(
     require(merge != null, "merge is required")
     require(merge.primaryKeys.nonEmpty || merge.sql.isDefined, "Provide merge.primaryKeys or merge.sql")
     require(sink.table.forall(nonBlank), "sink.table must be non-empty")
+    require(!sink.validateKeyUniqueness || merge.primaryKeys.nonEmpty,
+      "sink.validateKeyUniqueness requires merge.primaryKeys")
 
     def columns(name: String, names: Seq[String]): Unit = {
       require(names.forall(nonBlank) && names.distinct == names, s"$name must contain distinct column names")
@@ -66,8 +69,12 @@ case class Config(
       "dedupe.orderBy and merge.orderBy must match in the same order")
     require(dedupe.sql.isEmpty || dedupe.orderBy.isEmpty, "Choose dedupe.orderBy or dedupe.sql")
     if (dedupe.sql.isEmpty) {
-      require(orderBy.nonEmpty, "Provide merge.orderBy, dedupe.orderBy or dedupe.sql for every upsert")
+      require(orderBy.nonEmpty, "Window deduplication requires merge.orderBy or dedupe.orderBy")
       require(merge.primaryKeys.nonEmpty, "Window deduplication requires merge.primaryKeys")
+    } else if (merge.sql.isEmpty) {
+      require(merge.orderBy.nonEmpty, "A generated MERGE with dedupe.sql requires merge.orderBy")
+    }
+    if (orderBy.nonEmpty) {
       require(orderBy.exists(name => !merge.primaryKeys.contains(name)),
         "Ordering by primary keys alone cannot distinguish events for a key")
     }

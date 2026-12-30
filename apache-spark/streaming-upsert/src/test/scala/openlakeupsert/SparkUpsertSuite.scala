@@ -101,6 +101,50 @@ class SparkUpsertSuite extends munit.FunSuite {
     SqlValidation.validate(spark, config.copy(merge = Merge(sql = Some(valid))))
   }
 
+  test("optional startup check rejects duplicate composite keys before binding the checkpoint") {
+    val events = "lake.raw.key_events"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("key_check")
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      merge = Merge(Seq("tenant", "user id"), Seq("seq")), sink = Sink(validateKeyUniqueness = true))
+    for (table <- Seq(events, target)) {
+      spark.sql(s"CREATE TABLE $table (tenant INT, `user id` INT, seq BIGINT) USING iceberg")
+    }
+    spark.sql(s"INSERT INTO $target VALUES (1, 7, 1), (2, 7, 1), (1, 7, 2)")
+    spark.sql(s"INSERT INTO $events VALUES (1, 8, 1)")
+    val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+    assert(error.getMessage.contains(s"Duplicate primary keys in $target"))
+    assert(!Files.exists(progress))
+    assertEquals(spark.table(target).count(), 3L)
+
+    drain(job.copy(sink = Sink()))
+    assertEquals(spark.table(target).count(), 4L)
+    spark.sql(s"DELETE FROM $target WHERE seq = 2")
+    spark.sql(s"INSERT INTO $events VALUES (2, 7, 3)")
+    drain(job)
+    assertEquals(spark.table(target).orderBy("tenant", "user id").collect().toList,
+      List(Row(1, 7, 1L), Row(1, 8, 1L), Row(2, 7, 3L)))
+  }
+
+  test("a generated MERGE with custom dedupe compares the full ordering across batches") {
+    val target = "lake.raw.ordered_custom"
+    val job = config.copy(merge = Merge(Seq("id"), Seq("event_time", "seq")),
+      dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")))
+    spark.sql(s"CREATE TABLE $target (id INT, name STRING, event_time TIMESTAMP, seq INT) USING iceberg")
+    val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
+    def write(batchId: Long, values: String): Unit = {
+      val batch = spark.sql(s"SELECT * FROM VALUES $values AS events(id, name, event_time, seq)")
+      writer.upsert(batch, batchId)
+    }
+    val initial = "(1, 'Alice', TIMESTAMP '2026-01-02', 2)"
+    write(0L, s"$initial, $initial")
+    write(1L, "(1, 'older', TIMESTAMP '2026-01-01', 99)")
+    write(2L, "(1, 'equal', TIMESTAMP '2026-01-02', 2)")
+    assertEquals(spark.table(target).select("name").collect().toList, List(Row("Alice")))
+    write(3L, "(1, 'Alicia', TIMESTAMP '2026-01-02', 3)")
+    assertEquals(spark.table(target).select("name").collect().toList, List(Row("Alicia")))
+  }
+
   test("a missing or replaced sink needs explicit checkpoint recovery, then resumes normally") {
     val events = "lake.raw.recovery"
     val target = events + "_streaming_upsert"
