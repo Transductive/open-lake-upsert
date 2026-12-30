@@ -13,6 +13,7 @@ stream:
   trigger: 1 minute
 sink:
   table: lake.curated.customers
+  mergeMode: copy-on-write  # Only used when creating a missing sink.
   evolveSchema: true
 merge:
   primaryKeys: [tenant_id, customer_id]

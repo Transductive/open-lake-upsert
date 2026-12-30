@@ -9,7 +9,10 @@ class ConfigSuite extends munit.FunSuite {
     val rest = read("rest")
     assertEquals(rest.merge.softDelete, Some(SoftDelete("is_deleted")))
     assertEquals(rest.source.options("streaming-skip-delete-snapshots"), "true")
-    assertEquals(read("glue").merge.primaryKeys, Seq("tenant_id", "customer_id"))
+    val glue = read("glue")
+    assertEquals(glue.merge.primaryKeys, Seq("tenant_id", "customer_id"))
+    assertEquals(glue.sink.icebergMergeMode, Some("copy-on-write"))
+    assertEquals(rest.sink.icebergMergeMode, None)
     assert(read("custom").merge.sql.isDefined)
   }
 
@@ -34,6 +37,15 @@ class ConfigSuite extends munit.FunSuite {
     assertEquals(config.sink, Sink())
     assertEquals(config.engine, "spark")
     intercept[IllegalArgumentException](Config.parse(yaml, Map.empty))
+  }
+
+  test("sink merge modes support Iceberg names, abbreviations and environment variables") {
+    def read(value: String): Sink =
+      Config.parse(yaml + "sink: {mergeMode: '${MODE}'}\n", Map("ROOT" -> "/tmp", "MODE" -> value)).sink
+    Seq("CoW", "copy-on-write").foreach(mode => assertEquals(read(mode).icebergMergeMode, Some("copy-on-write")))
+    Seq("MoR", "merge-on-read").foreach(mode => assertEquals(read(mode).icebergMergeMode, Some("merge-on-read")))
+    val error = intercept[IllegalArgumentException](read("append"))
+    assert(error.getMessage.contains("sink.mergeMode"))
   }
 
   test("typos, duplicate YAML keys and ambiguous settings fail fast") {

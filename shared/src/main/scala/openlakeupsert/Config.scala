@@ -1,6 +1,7 @@
 package openlakeupsert
 
 import java.nio.file.{Files, Path}
+import java.util.Locale
 import java.util.regex.Matcher
 
 import com.fasterxml.jackson.core.JsonParser
@@ -20,8 +21,15 @@ case class Stream(
 case class Sink(
     table: Option[String] = None,
     createSql: Option[String] = None,
-    evolveSchema: Boolean = false
-)
+    evolveSchema: Boolean = false,
+    mergeMode: Option[String] = None
+) {
+  def icebergMergeMode: Option[String] = mergeMode.map(_.trim.toLowerCase(Locale.ROOT)).map {
+    case "cow" => "copy-on-write"
+    case "mor" => "merge-on-read"
+    case mode => mode
+  }
+}
 case class Dedupe(
     enabled: Boolean = true,
     orderBy: Seq[String] = Seq.empty,
@@ -54,6 +62,8 @@ case class Config(
     require(merge != null, "merge is required")
     require(merge.primaryKeys.nonEmpty || merge.sql.isDefined, "Provide merge.primaryKeys or merge.sql")
     require(sink.table.forall(nonBlank), "sink.table must be non-empty")
+    require(sink.icebergMergeMode.forall(Set("copy-on-write", "merge-on-read")),
+      "sink.mergeMode must be copy-on-write (CoW) or merge-on-read (MoR)")
 
     def columns(name: String, names: Seq[String]): Unit = {
       require(names.forall(nonBlank) && names.distinct == names, s"$name must contain distinct column names")

@@ -1,11 +1,12 @@
 package openlakeupsert
 
-import org.apache.iceberg.Schema
+import org.apache.iceberg.{PartitionSpec, Schema, TableProperties}
 import org.apache.iceberg.exceptions.AlreadyExistsException
 import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, TimestampNTZType, TimestampType}
+import org.slf4j.LoggerFactory
 
 import scala.jdk.CollectionConverters._
 
@@ -17,6 +18,8 @@ private[openlakeupsert] case class TableRef(catalog: String, id: Identifier) {
 }
 
 private[openlakeupsert] object IcebergTables {
+  private val log = LoggerFactory.getLogger(getClass)
+
   def resolve(spark: SparkSession, name: String): TableRef = {
     val resolved = Spark3Util.catalogAndIdentifier(spark, name)
     TableRef(resolved.catalog().name(), resolved.identifier())
@@ -46,11 +49,16 @@ private[openlakeupsert] object IcebergTables {
       checkpoint.beforeCreate(sink.sql)
       config.sink.createSql match {
         case Some(ddl) =>
+          if (config.sink.mergeMode.isDefined) {
+            log.warn("sink.createSql overrides sink.mergeMode. Set write.merge.mode in the DDL's TBLPROPERTIES.")
+          }
           spark.sql(ddl.replace("{{sink}}", sink.sql).replace("{{source}}", source.sql))
         case None =>
           val catalog = Spark3Util.loadIcebergCatalog(spark, sink.catalog)
           val identifier = Spark3Util.identifierToTableIdentifier(sink.id)
-          try catalog.createTable(identifier, schema)
+          // Set the mode in the create request so a concurrent creator's settings always win.
+          val properties = config.sink.icebergMergeMode.map(TableProperties.MERGE_MODE -> _).toMap
+          try catalog.createTable(identifier, schema, PartitionSpec.unpartitioned(), properties.asJava)
           catch {
             // Another writer may have created the table after the existence check.
             case _: AlreadyExistsException => ()

@@ -2,6 +2,7 @@ package openlakeupsert
 
 import java.nio.file.Files
 import java.util.concurrent.{FutureTask, TimeUnit}
+import org.apache.iceberg.spark.Spark3Util
 import org.apache.spark.sql.{Row, SparkSession}
 import scala.concurrent.duration._
 
@@ -99,6 +100,56 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(!Files.exists(progress))
     val valid = "WITH x AS (SELECT * FROM {{batch}}) MERGE INTO {{sink}} t USING x s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
     SqlValidation.validate(spark, config.copy(merge = Merge(sql = Some(valid))))
+  }
+
+  test("auto-creation sets only write.merge.mode and existing sinks keep their mode on restart") {
+    for ((name, initial, requested) <- Seq(
+      ("cow", Some("copy-on-write"), "merge-on-read"),
+      ("mor", Some("merge-on-read"), "copy-on-write"),
+      ("default_mode", None, "merge-on-read")
+    )) {
+      val events = s"lake.raw.events_$name"
+      val target = events + "_streaming_upsert"
+      val job = config.copy(source = Source(events), stream = Stream(dir.resolve(name).toString, "availableNow"),
+        sink = Sink(mergeMode = initial, evolveSchema = true), merge = Merge(Seq("id"), Seq("seq")))
+      def checkProperties(): Unit = {
+        val properties = Spark3Util.loadIcebergTable(spark, target).properties()
+        assertEquals(Option(properties.get("write.merge.mode")), initial)
+        assert(!properties.containsKey("write.update.mode"))
+        assert(!properties.containsKey("write.delete.mode"))
+      }
+      spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+      spark.sql(s"INSERT INTO $events VALUES (1, 1), (2, 1)")
+      drain(job)
+      checkProperties()
+
+      spark.sql(s"ALTER TABLE $events ADD COLUMN region STRING")
+      spark.sql(s"INSERT INTO $events VALUES (1, 2, 'east')")
+      drain(job.copy(sink = job.sink.copy(mergeMode = Some(requested))))
+      checkProperties()
+      assertEquals(spark.table(target).orderBy("id").collect().toList,
+        List(Row(1, 2L, "east"), Row(2, 1L, null)))
+      val deletes = spark.sql(s"SELECT content FROM $target.files WHERE content <> 0").collect().toList
+      if (name == "mor") assert(deletes.nonEmpty && deletes.forall(_.getInt(0) == 1))
+      else assert(deletes.isEmpty)
+    }
+  }
+
+  test("custom sink DDL controls its own merge mode and v3 uses deletion vectors") {
+    val events = "lake.raw.events_v3"
+    val target = "lake.raw.custom_v3"
+    val ddl = """CREATE TABLE {{sink}} (id INT, seq BIGINT) USING iceberg
+                |TBLPROPERTIES ('format-version'='3', 'write.merge.mode'='merge-on-read')""".stripMargin
+    val job = config.copy(source = Source(events), stream = Stream(dir.resolve("v3").toString, "availableNow"),
+      sink = Sink(Some(target), Some(ddl), mergeMode = Some("CoW")), merge = Merge(Seq("id"), Seq("seq")))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1), (2, 1)")
+    drain(job)
+    spark.sql(s"INSERT INTO $events VALUES (1, 2)")
+    drain(job)
+    val deletes = spark.sql(s"SELECT content, file_format FROM $target.files WHERE content <> 0").collect()
+    assert(deletes.nonEmpty && deletes.forall(row => row.getInt(0) == 1 && row.getString(1) == "PUFFIN"))
+    assertEquals(spark.table(target).orderBy("id").collect().toList, List(Row(1, 2L), Row(2, 1L)))
   }
 
   test("custom MERGE can accept older events after built-in window deduplication") {

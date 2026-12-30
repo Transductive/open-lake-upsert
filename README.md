@@ -37,6 +37,33 @@ The new table starts empty and unpartitioned. The stream populates it from appen
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
+### Choose the merge mode for a new sink
+
+```yaml
+sink:
+  table: lake.curated.customers
+  mergeMode: merge-on-read
+  evolveSchema: true
+```
+
+Set `sink.mergeMode` to `copy-on-write` (CoW) or `merge-on-read` (MoR).
+The short names also work, case-insensitively. The job sets only
+[`write.merge.mode`](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
+in the Iceberg create request. Omit it to use catalog defaults. Iceberg defaults
+to copy-on-write. The setting leaves the table format version unchanged.
+
+Existing tables keep their properties, including across restarts and schema
+evolution. If you supply `sink.createSql`, the DDL takes precedence. Specify the
+mode there with `TBLPROPERTIES ('write.merge.mode' = 'merge-on-read')`.
+
+For a Glue or REST sink queried from Snowflake, use Parquet data files.
+CoW rewrites affected data files. MoR uses position deletes on Iceberg v2
+and deletion vectors on v3. [Snowflake supports both for externally managed
+tables](https://docs.snowflake.com/en/user-guide/tables-iceberg#considerations-and-limitations)
+and excludes equality deletes. With MoR, schedule [table maintenance](https://docs.snowflake.com/en/user-guide/tables-iceberg-manage#use-row-level-deletes)
+to keep delete files from accumulating. If Snowflake also writes to the table,
+check [how Snowflake synchronizes write modes](https://docs.snowflake.com/en/user-guide/tables-iceberg-manage#write-mode-property-synchronization).
+
 ### Inspect the SQL for a batch
 
 At stream startup, the driver generates both SQL statements from the source
