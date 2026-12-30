@@ -115,7 +115,7 @@ sbt streamingUpsert/package
 spark-submit \
   --class openlakeupsert.Main \
   --packages io.delta:delta-spark_4.1_2.13:4.5.0,com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.21.2 \
-  apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-0.0.1.jar \
+  apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-0.0.2.jar \
   apache-spark/streaming-upsert/examples/delta.yaml
 ```
 
