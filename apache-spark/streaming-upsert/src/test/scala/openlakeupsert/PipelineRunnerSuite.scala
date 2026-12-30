@@ -1,13 +1,13 @@
 package openlakeupsert
 
-import org.apache.iceberg.Schema
-import org.apache.iceberg.types.Types.{IntegerType, NestedField, StringType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 
 class PipelineRunnerSuite extends munit.FunSuite {
-  private val id = NestedField.optional(1, "id", IntegerType.get())
-  private val region = NestedField.optional(2, "region", StringType.get())
-  private val initial = new Schema(id)
-  private val extended = new Schema(id, region)
+  private val id = StructField("id", IntegerType)
+  private val region = StructField("region", StringType)
+  private def projection(fields: StructField*) = SourceProjection(StructType(fields), Map.empty)
+  private val initial = projection(id)
+  private val extended = projection(id, region)
 
   private def retryable(): Throwable = {
     val condition = intercept[RetryableCondition.ColumnsAdded] {
@@ -23,11 +23,42 @@ class PipelineRunnerSuite extends munit.FunSuite {
     for ((source, current, evolve) <- Seq(
       (initial, extended, false),
       (extended, initial, true),
-      (initial, new Schema(NestedField.optional(1, "id", StringType.get()), region), true),
-      (initial, new Schema(NestedField.optional(3, "id", IntegerType.get())), true)
+      (initial, projection(id.copy(dataType = StringType), region), true),
+      (initial, projection(id.copy(nullable = false)), true),
+      (initial.copy(fieldIds = Map(1 -> "id")), initial.copy(fieldIds = Map(3 -> "id")), true)
     )) {
       val error = intercept[RuntimeException](SparkUpsert.validateProjection(source, current, evolve))
       assertEquals(RetryableCondition.find(error), None)
+    }
+  }
+
+  test("comments at any depth and top-level moves can accompany a restart for new columns") {
+    def details(label: StructField) =
+      StructField("details", ArrayType(MapType(StringType, StructType(Seq(label)))))
+    val label = StructField("label", StringType)
+    val original = projection(id, details(label))
+    val documented = id.withComment("Customer ID")
+    val reordered = projection(details(label.withComment("New")), documented)
+    SparkUpsert.validateProjection(original, reordered, evolve = false)
+    SparkUpsert.validateProjection(reordered, original, evolve = false)
+    val added = projection(details(label.withComment("New")), region, documented)
+    assertEquals(original.addedColumns(added), Seq("region"))
+    intercept[RetryableCondition.ColumnsAdded](SparkUpsert.validateProjection(original, added, evolve = true))
+  }
+
+  test("a comment and a new column cannot hide an incompatible nested change") {
+    val code = StructField("code", IntegerType)
+    val label = StructField("label", StringType)
+    def payload(fields: StructField*) = StructField("details", StructType(fields))
+    val original = projection(id, payload(code, label))
+    val changed = Seq(
+      payload(code.copy(name = "renamed"), label),
+      payload(code.copy(dataType = LongType), label),
+      payload(code.copy(nullable = false), label),
+      payload(code), payload(label, code), payload(code, label, region))
+    changed.foreach { field =>
+      val current = projection(id.withComment("Customer ID"), field, region)
+      intercept[IllegalArgumentException](SparkUpsert.validateProjection(original, current, evolve = true))
     }
   }
 

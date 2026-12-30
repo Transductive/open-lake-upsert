@@ -2,7 +2,7 @@ package openlakeupsert
 
 import java.util.UUID
 import org.apache.iceberg.{RowLevelOperationMode, Schema, TableProperties}
-import org.apache.iceberg.spark.Spark3Util
+import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableInfo}
@@ -42,19 +42,15 @@ private[openlakeupsert] object IcebergTables {
     lazy val schema: StructType = new TableInfo.Builder().withColumns(table.columns()).build().schema()
     // Use the same Spark catalog result. Spark's StructType alone loses Iceberg field IDs.
     lazy val icebergSchema: Schema = Spark3Util.toIcebergTable(table).schema()
+    lazy val projection: SourceProjection = SourceProjection(schema, fieldIds(icebergSchema))
   }
 
-  def addedColumns(previous: Schema, current: Schema): Seq[String] = {
-    if (previous.asStruct() == current.asStruct()) return Seq.empty
-    previous.columns().asScala.foreach { field =>
-      require(current.asStruct().field(field.fieldId()) == field,
-        s"Source column '${field.name()}' (Iceberg field ID ${field.fieldId()}) changed or was removed. " +
-          "Only top-level additions are supported. Review the sink mapping and checkpoint")
-    }
-    current.columns().asScala.collect {
-      case field if previous.asStruct().field(field.fieldId()) == null => field.name()
-    }.toSeq
-  }
+  private def fieldIds(schema: Schema): Map[Int, String] =
+    schema.idToName().asScala.iterator.map { case (id, name) => id.intValue() -> name }.toMap
+
+  // Existing checkpoints store the Iceberg schema. Decode it once on resume.
+  def savedProjection(schema: Schema): SourceProjection =
+    SourceProjection(SparkSchemaUtil.convert(schema), fieldIds(schema))
 
   def refresh(spark: SparkSession, ref: TableRef): TableState = {
     val catalog = spark.sessionState.catalogManager.catalog(ref.catalog) match {
@@ -132,6 +128,7 @@ private[openlakeupsert] object IcebergTables {
         val sql = s"ALTER TABLE ${sink.sql} ADD COLUMNS (${fields.toDDL})"
         val parsed = SqlValidation.addedSchema(spark, sql)
         SinkSchema.validateTypes(sink, fields, parsed)
+        SinkSchema.checkStorageTypes(sink, parsed)
         if (!preview) SinkSchema.warnConversions(sink, initial.icebergSchema, parsed)
         sql -> parsed
       }

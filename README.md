@@ -46,7 +46,13 @@ batch, go through the same upsert logic. Existing sinks skip creation.
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
-### Type checks for generated DDL
+### Type checks before sink DDL
+
+Use `INT` for narrow integers in Spark SQL. Spark accepts `TINYINT` and
+`SMALLINT` in a table definition, but reads those Iceberg columns back as
+`INT`. The pipeline rejects those two declarations before executing a generated
+or custom `CREATE TABLE` or a generated `ADD COLUMNS`, including nested fields.
+For example, use `CAST(status_code AS INT) AS status_code` in `dedupe.sql`.
 
 Before creating a sink or adding columns, the job compares the intended Spark
 types with the types Spark parses from the generated SQL. A mismatch stops
@@ -254,9 +260,9 @@ Reordering a composite key is fine. A different key set or source UUID stops
 startup, even with sink recovery enabled. For SQL-only pipelines, the check
 covers the keys declared in `merge.primaryKeys`.
 
-Each existing source field must keep its Iceberg field ID, name and definition.
-This catches a rename or a drop and re-add under the same name while the job
-was offline. Additions of top-level fields require `sink.evolveSchema: true`.
+The [source evolution checks](#source-evolution) compare Spark columns and types.
+The saved field IDs also catch a drop and re-add under the same name while the
+job was offline. Additions of top-level fields require `sink.evolveSchema: true`.
 After verifying the sink, the job saves the updated schema for the next start.
 These checks use catalog metadata and checkpoint files, with no table scan.
 
@@ -427,6 +433,42 @@ checkpoint commit. The generated MERGE leaves equal versions unchanged on
 replay. Copy-on-write can still rewrite matched data files even when all
 row values stay the same. Custom MERGEs must handle their own replays.
 
+### Source evolution
+
+The job checks the source when it opens a checkpoint and again at the start of
+each `foreachBatch`. A metadata change alone may not trigger a batch. This is a
+best-effort guide for changes between those checks. It assumes Spark can still
+read the table and resume its offsets.
+
+| Source change | Running stream | Next start with the same checkpoint |
+| --- | --- | --- |
+| Add, edit or remove a column comment, including a nested comment | Continue | Resume |
+| Reorder top-level columns with the same names, types and field IDs | Continue | Resume |
+| Change table properties, partition spec or write order | Continue if readable | Resume if readable |
+| Change only metadata such as a schema version, default value or identifier fields, keeping the same Spark columns, types, nullability and field IDs | Continue | Resume |
+| Add one or more top-level columns with `sink.evolveSchema: true` | Restart and replay the interrupted batch | Use the new projection at startup |
+| Add top-level columns with evolution off (default) | Stop before MERGE | Enable evolution to resume |
+| Rename, remove, or drop and recreate a field, including under its old name | Stop | Reject the changed schema |
+| Change a Spark type, including widening `INT` to `BIGINT`, or change nullability | Stop | Reject the changed schema |
+| Add, drop, rename or reorder fields inside an existing struct, array element or map | Stop | Reject the changed schema |
+| Lose access to the source or move it to a new name | Stop if the configured reference no longer resolves | Restore access or update the reference to the same source and sink |
+| Replace the source table with a different UUID | Stop | Restore the original source or review the switch and use a fresh checkpoint |
+
+These checks use the configured merge keys. Changing the order of a composite
+key is safe on resume. Changing the set of configured keys stops startup.
+
+Comments and top-level moves leave the existing sink layout unchanged. A new
+top-level column can itself contain a struct, array or map. The restart applies
+even if custom SQL excludes the new column. Only fields selected for the sink
+are added, as optional columns. An incompatible change in the same update stops
+the job even when additions are enabled.
+
+Only a top-level addition can trigger an automatic **source** restart.
+`SparkUpsert.run` and the CLI use the [restart budget](#automatic-restarts).
+With no retries left, or when using `SparkUpsert.start` directly, start the job
+again with the same checkpoint after addressing the change. A startup check
+does not consume a retry.
+
 ## Pipeline settings
 
 - `source.options` passes Iceberg reader settings through to Spark. `stream.trigger`
@@ -448,7 +490,8 @@ row values stay the same. Custom MERGEs must handle their own replays.
 - `sink.evolveSchema: true` adds missing top-level columns as optional fields.
   The CLI restarts from the same checkpoint when new columns appear during streaming.
   Spark logs the interrupted batch before retrying with the updated schema.
-  Other schema changes require review. Automatic evolution defaults to off.
+  See [source evolution](#source-evolution) for changes that can continue in place.
+  Automatic evolution defaults to off.
 - [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml) can replace either step.
   `dedupe.sql` must query `{{batch}}` and return at most one row per key. The job checks
   this when keys are configured. A custom query owns the winner selection and payload

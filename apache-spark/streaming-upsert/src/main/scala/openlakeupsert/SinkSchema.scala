@@ -3,23 +3,40 @@ package openlakeupsert
 import org.apache.iceberg.Schema
 import org.apache.iceberg.spark.SparkSchemaUtil
 import org.apache.iceberg.types.Type
-import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, MapType, ShortType, StructType, TimestampType}
 import org.slf4j.LoggerFactory
 import scala.jdk.CollectionConverters._
 
 private[openlakeupsert] object SinkSchema {
   private val log = LoggerFactory.getLogger(getClass)
 
+  private def sqlType(t: DataType): String = if (t == TimestampType) "TIMESTAMP_LTZ" else t.sql
+
   // Spark can render TIMESTAMP_LTZ as TIMESTAMP and parse it back as TIMESTAMP_NTZ.
   // Compare the parsed command with the intended types before publishing any DDL.
   def validateTypes(sink: TableRef, expected: StructType, parsed: StructType): Unit = {
-    def sqlType(t: DataType): String = if (t == TimestampType) "TIMESTAMP_LTZ" else t.sql
     require(expected.fieldNames.sameElements(parsed.fieldNames), s"Generated DDL changed column names in ${sink.sql}")
     expected.zip(parsed).foreach { case (before, after) =>
       require(DataType.equalsIgnoreNullability(before.dataType, after.dataType),
         s"Generated DDL for ${sink.sql} changes column '${before.name}' from ${sqlType(before.dataType)} " +
           s"to ${sqlType(after.dataType)}. Check spark.sql.timestampType or supply an explicit sink schema")
     }
+  }
+
+  // Spark accepts narrow integers in DDL, but they come back as INT on restart.
+  def checkStorageTypes(sink: TableRef, parsed: StructType): Unit = {
+    def check(path: String, t: DataType): Unit = t match {
+      case ByteType | ShortType =>
+        throw new IllegalArgumentException(s"Column '$path' in ${sink.sql} requests ${t.sql}. " +
+          "Iceberg returns INT. Use INT in the projection and sink DDL")
+      case StructType(fields) => fields.foreach(f => check(s"$path.${f.name}", f.dataType))
+      case ArrayType(element, _) => check(s"$path.element", element)
+      case MapType(key, value, _) =>
+        check(s"$path.key", key)
+        check(s"$path.value", value)
+      case _ => ()
+    }
+    parsed.foreach(f => check(f.name, f.dataType))
   }
 
   def warnConversions(sink: TableRef, source: Schema, parsed: StructType): Unit =

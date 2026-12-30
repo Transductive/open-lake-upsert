@@ -394,6 +394,46 @@ class SparkUpsertSuite extends munit.FunSuite {
     } finally spark.conf.set(setting, default)
   }
 
+  test("reject Iceberg type changes before CREATE or ADD COLUMNS and resume with an explicit INT") {
+    val events = "lake.raw.narrow_events"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("narrow")
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq")), sink = Sink(evolveSchema = true))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    def project(t: String): Config = job.copy(dedupe = Dedupe(sql = Some(
+      s"SELECT id, seq, CAST(42 AS $t) AS status_code FROM {{batch}}")))
+    def reject(c: Config, t: String): Unit = {
+      val error = intercept[IllegalArgumentException](drain(c))
+      Seq("status_code", t, "Iceberg returns INT").foreach { part =>
+        assert(error.getMessage.contains(part), error.getMessage)
+      }
+    }
+    val narrow = Seq("TINYINT", "SMALLINT")
+    narrow.foreach { t =>
+      reject(project(t), t)
+      val ddl = s"CREATE TABLE {{sink}} (id INT, seq BIGINT, status_code $t) USING iceberg"
+      reject(project(t).copy(sink = Sink(createSql = Some(ddl))), t)
+      assert(!spark.catalog.tableExists(target) && !Files.exists(progress))
+    }
+    val nested = "SELECT id, seq, array(named_struct('status_code', CAST(42 AS SMALLINT))) AS history FROM {{batch}}"
+    reject(job.copy(dedupe = Dedupe(sql = Some(nested))), "SMALLINT")
+    assert(!spark.catalog.tableExists(target) && !Files.exists(progress))
+
+    drain(job)
+    val saved = Files.readString(progress.resolve("_open_lake_upsert_source.json"))
+    spark.sql(s"INSERT INTO $events VALUES (1, 2)")
+    narrow.foreach(t => reject(project(t), t))
+    spark.catalog.refreshTable(target)
+    assertEquals(spark.table(target).columns.toList, List("id", "seq"))
+    assertEquals(Files.readString(progress.resolve("_open_lake_upsert_source.json")), saved)
+    assert(!Files.exists(progress.resolve("commits").resolve("1")))
+    drain(project("INT"))
+    drain(project("INT"))
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 2L, 42)))
+  }
+
   test("automatic creation and evolution warn only for lossy Iceberg fields being written") {
     val events = "lake.raw.native_types"
     val job = config.copy(source = Source(events), stream = Stream(dir.resolve("native_types").toString, "availableNow"),
@@ -955,6 +995,41 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(spark.table(s"$source.snapshots").where("operation = 'delete'").count() > 0)
     append("(4, 1, 'Dora', TIMESTAMP '2026-01-05', 1, false)")
     assertEquals(state, beforeDelete :+ Row(4, 1, "Dora", 1L, false))
+  }
+
+  test("source comments and top-level reordering keep the same query and checkpoint with evolution off") {
+    val events = "lake.raw.documented_events"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("documented")
+    val job = config.copy(source = Source(events), merge = Merge(Seq("id"), Seq("seq")),
+      stream = Stream(progress.toString, "500 milliseconds", maxRestarts = 0))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT, name STRING COMMENT 'Original') USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1, 'Alice')")
+    val query = SparkUpsert.start(spark, job)
+    val metadata = progress.resolve("metadata")
+    try {
+      query.processAllAvailable()
+      spark.sql(s"ALTER TABLE $events ALTER COLUMN name COMMENT 'First name'")
+      spark.sql(s"INSERT INTO $events VALUES (1, 2, 'Alicia')")
+      query.processAllAvailable()
+      spark.catalog.refreshTable(target)
+      assertEquals(spark.table(target).collect().toList, List(Row(1, 2L, "Alicia")))
+
+      spark.sql(s"ALTER TABLE $events ALTER COLUMN name FIRST")
+      spark.sql(s"INSERT INTO $events VALUES ('Ally', 1, 3)")
+      query.processAllAvailable()
+      assert(query.isActive)
+      spark.catalog.refreshTable(target)
+      assertEquals(spark.table(target).collect().toList, List(Row(1, 3L, "Ally")))
+    } finally if (query.isActive) query.stop()
+
+    val original = Files.readString(metadata)
+    spark.sql(s"ALTER TABLE $events ALTER COLUMN name COMMENT 'Display name'")
+    spark.sql(s"INSERT INTO $events VALUES ('Al', 1, 4)")
+    drain(job.copy(stream = job.stream.copy(trigger = "availableNow")))
+    assertEquals(Files.readString(metadata), original)
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 4L, "Al")))
+    assertEquals(spark.table(target).schema("name").getComment(), Some("Original"))
   }
 
   test("add top-level columns on opt-in and resume the same checkpoint") {

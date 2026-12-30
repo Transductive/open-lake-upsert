@@ -48,6 +48,7 @@ private[openlakeupsert] object SqlValidation {
       case create: CreateTable if create.tableName == sink.id &&
           create.tableSpec.provider.exists(_.equalsIgnoreCase("iceberg")) =>
         // Check the plugin's transforms before Spark can publish a new sink.
+        SinkSchema.checkStorageTypes(sink, create.tableSchema)
         Spark3Util.toPartitionSpec(SparkSchemaUtil.convert(create.tableSchema), create.partitioning.toArray)
         create
       case _ => throw new IllegalArgumentException(s"Expected CREATE TABLE ${sink.sql} (...) USING iceberg")

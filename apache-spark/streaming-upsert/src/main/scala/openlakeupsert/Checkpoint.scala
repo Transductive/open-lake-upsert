@@ -65,7 +65,7 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
         s"Source UUID changed for checkpoint $path. Review the source and use a fresh checkpoint if switching tables")
       require(saved.required("primaryKeys") == current.get("primaryKeys"),
         s"Primary keys changed for checkpoint $path. Review the sink and use a fresh checkpoint if changing keys")
-      val added = IcebergTables.addedColumns(priorSchema, source.icebergSchema)
+      val added = IcebergTables.savedProjection(priorSchema).addedColumns(source.projection)
       require(added.isEmpty || evolve,
         s"Source columns added (${added.mkString(", ")}). Enable sink.evolveSchema to resume $path")
     case None if fs.exists(binding) || fs.exists(metadata) =>
