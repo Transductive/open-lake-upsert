@@ -1,4 +1,5 @@
 **
+!LICENSE
 !build.sbt
 !project/build.properties
 !duckdb/microbatch-upsert/build.sbt

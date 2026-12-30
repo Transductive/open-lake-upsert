@@ -1,5 +1,6 @@
 name := "open-lake-upsert-lakecursor"
 Compile / packageBin / artifactPath := target.value / "open-lake-upsert-lakecursor.jar"
+Compile / packageBin / mappings += (baseDirectory.value.getParentFile.getParentFile / "LICENSE") -> "META-INF/LICENSE"
 
 // The release SDK contains multiple engines. Use only the matching Iceberg reader.
 val lakecursorVersion = "0.0.3"

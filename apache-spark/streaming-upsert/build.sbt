@@ -2,6 +2,8 @@ name := "open-lake-upsert"
 version := "0.1.0-SNAPSHOT"
 scalaVersion := "2.13.17"
 
+Compile / packageBin / mappings += (baseDirectory.value.getParentFile.getParentFile / "LICENSE") -> "META-INF/LICENSE"
+
 val sparkVersion = "4.1.4"
 val sparkLine = sparkVersion.split('.').take(2).mkString(".")
 val icebergSparkRuntime = s"iceberg-spark-runtime-$sparkLine"

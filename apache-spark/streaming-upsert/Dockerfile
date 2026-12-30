@@ -4,6 +4,7 @@ FROM maven:3.9.16-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c01
 ADD --checksum=sha256:f01b20d7dd6f74bba381a069aebf9f953fe918d6e38fb21b439169e8c0ec6f49 \
     https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/1.13.2/sbt-launch-1.13.2.jar /tmp/sbt.jar
 WORKDIR /src/apache-spark/streaming-upsert
+COPY LICENSE /src/LICENSE
 COPY apache-spark/streaming-upsert/project/build.properties project/
 COPY apache-spark/streaming-upsert/build.sbt ./
 COPY shared/src/main/scala /src/shared/src/main/scala
@@ -41,6 +42,7 @@ RUN set -eu; arch="$(uname -m)"; zstd_arch="$arch"; \
 
 FROM basis AS runtime
 # Keep Basis's non-root user and entrypoint. Resolve connectors at build time only.
+COPY --chmod=0644 LICENSE /opt/spark/open-lake-upsert.LICENSE
 COPY --from=codecs --chown=0:0 /tmp/native/ /opt/spark/native/
 ENV JAVA_TOOL_OPTIONS="-DZstdNativePath=/opt/spark/native/libzstd-jni.so -Dorg.xerial.snappy.lib.path=/opt/spark/native"
 ADD --chmod=0644 --checksum=sha256:3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82 \
