@@ -11,6 +11,8 @@ private[openlakeupsert] object RetryableCondition {
   final class ColumnsAdded(names: Seq[String]) extends RetryableCondition(
     s"Source columns added (${names.mkString(", ")}). Restart from the checkpoint to refresh the projection")
 
+  final class SinkChanged(reason: String) extends RetryableCondition(reason)
+
   def find(failure: Throwable): Option[RetryableCondition] =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).collectFirst {
       case condition: RetryableCondition => condition
@@ -33,7 +35,7 @@ private[openlakeupsert] object PipelineRunner {
           // Spark emits progress after a completed trigger. Idle triggers have no addBatch.
           val progressed = query.recentProgress.exists(_.durationMs.containsKey("addBatch"))
           val attempt = budget.next(failure, progressed)
-          log.warn(s"Restarting stream ${query.id} ($attempt/$maxRestarts) from its checkpoint", failure)
+          log.warn(s"Restarting stream ${query.id} ($attempt/$maxRestarts)", failure)
       }
     }
   }

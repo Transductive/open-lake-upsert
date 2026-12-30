@@ -4,6 +4,10 @@ import java.util.UUID
 import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedIdentifier, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{MultiAlias, Star, UnresolvedAlias, UnresolvedAttribute}
+import org.apache.spark.sql.catalyst.expressions.{Alias, NamedExpression}
+import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, InsertAction, InsertStarAction, Project, SetOperation, Union, UpdateAction, UpdateStarAction}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateTable, LogicalPlan, MergeIntoTable, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.catalyst.plans.logical.{SetWriteDistributionAndOrdering, SortOrderParserUtil}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -94,13 +98,70 @@ private[openlakeupsert] object SqlValidation {
       }
   }
 
-  def validate(spark: SparkSession, config: Config): Unit = {
-    val parser = spark.sessionState.sqlParser
+  case class Mapping(projected: Option[Seq[String]], written: Option[Seq[String]])
+
+  def validate(spark: SparkSession, config: Config): Mapping =
+    inspect(config, spark.sessionState.sqlParser, spark.sessionState.conf.resolver)
+
+  def preview(config: Config): Mapping = SparkSession.getActiveSession match {
+    case Some(spark) => validate(spark, config)
+    case None => inspect(config, CatalystSqlParser, _.equalsIgnoreCase(_))
+  }
+
+  private def inspect(config: Config, parser: ParserInterface, sameName: (String, String) => Boolean): Mapping = {
     // Unique names let the parser distinguish table references from comments and string literals.
     val suffix = UUID.randomUUID().toString.replace("-", "")
     val batch = "batch_" + suffix
     val sink = "sink_" + suffix
-    val sameName = spark.sessionState.conf.resolver
+
+    def distinctNames(names: Seq[String], setting: String): Seq[String] = {
+      names.foreach { name =>
+        require(name.trim.nonEmpty && names.count(sameName(_, name)) == 1,
+          s"$setting has an empty or ambiguous column '$name'. Give each column a distinct name")
+      }
+      names
+    }
+
+    // Inspect syntax before Spark expands stars or invents names for expressions.
+    // The parser represents COUNT(*) as COUNT(1) and multiplication as arithmetic.
+    def explicitColumns(plan: LogicalPlan, setting: String): Option[Seq[String]] = {
+      def names(columns: Seq[NamedExpression]): Seq[String] = {
+        val result = columns.flatMap {
+          case attr: UnresolvedAttribute => Seq(attr.nameParts.last)
+          case alias: Alias => Seq(alias.name)
+          case multi: MultiAlias => multi.names
+          case alias: UnresolvedAlias => alias.child match {
+            case attr: UnresolvedAttribute => Seq(attr.nameParts.last)
+            case _ => throw new IllegalArgumentException(s"$setting requires an alias for ${alias.child.sql}")
+          }
+          case other => throw new IllegalArgumentException(s"$setting requires an explicit column name for ${other.sql}")
+        }
+        distinctNames(result, setting)
+      }
+      def visit(node: LogicalPlan): Option[Seq[String]] = {
+        val wildcard = node.expressions.exists(_.exists {
+          case _: Star | _: UpdateStarAction | _: InsertStarAction => true
+          case _ => false
+        })
+        require(!wildcard, s"$setting must name each column explicitly. Wildcard expansion is not supported")
+        val inputs = node.children.map(visit)
+        node.subqueries.foreach(visit)
+        node match {
+          case cte: UnresolvedWith => cte.cteRelations.foreach(entry => visit(entry._2))
+          case _ => ()
+        }
+        node match {
+          case project: Project => Some(names(project.projectList))
+          case aggregate: Aggregate => Some(names(aggregate.aggregateExpressions))
+          case _: Union | _: SetOperation =>
+            require(inputs.forall(_.isDefined), s"$setting needs an explicit SELECT list in each branch")
+            inputs.head
+          case _ if inputs.size == 1 => inputs.head
+          case _ => None
+        }
+      }
+      visit(plan)
+    }
 
     // Only follow CTEs that reach the USING query. An unused CTE can mention the batch.
     def readsBatch(plan: LogicalPlan, names: Set[String] = Set(batch)): Boolean = plan match {
@@ -118,13 +179,16 @@ private[openlakeupsert] object SqlValidation {
       case _ => plan.children.exists(child => readsBatch(child, names))
     }
 
-    config.dedupe.sql.foreach { sql =>
+    val projected = config.dedupe.sql.map { sql =>
       val query = parser.parseQuery(sql.replace("{{batch}}", batch))
       require(readsBatch(query), "dedupe.sql must query {{batch}}")
+      explicitColumns(query, "dedupe.sql").getOrElse(
+        throw new IllegalArgumentException("dedupe.sql needs an explicit SELECT list"))
     }
 
-    config.merge.sql.foreach { sql =>
+    val written = config.merge.sql.map { sql =>
       val plan = parser.parsePlan(sql.replace("{{sink}}", sink).replace("{{batch}}", batch))
+      explicitColumns(plan, "merge.sql")
       val statement = plan match {
         case cte: UnresolvedWith => cte.child
         case other => other
@@ -136,8 +200,31 @@ private[openlakeupsert] object SqlValidation {
             case _ => false
           }
           require(targetsSink && readsBatch(plan), "merge.sql must MERGE INTO {{sink}} using {{batch}}")
+          val target = merge.targetTable match {
+            case alias: SubqueryAlias => alias.identifier.name
+            case _ => sink
+          }
+          val actions = merge.matchedActions ++ merge.notMatchedActions ++ merge.notMatchedBySourceActions
+          actions.flatMap { action =>
+            val assignments = action match {
+              case update: UpdateAction => update.assignments
+              case insert: InsertAction => insert.assignments
+              case _ => Seq.empty
+            }
+            // Only direct top-level assignments can drive ADD COLUMNS. Spark resolves nested paths.
+            val fields = assignments.flatMap(_.key match {
+              case attr: UnresolvedAttribute => attr.nameParts match {
+                case Seq(name) => Some(name)
+                case Seq(alias, name) if sameName(alias, target) => Some(name)
+                case _ => None
+              }
+              case _ => throw new IllegalArgumentException("merge.sql requires a named assignment target")
+            })
+            distinctNames(fields, "merge.sql")
+          }.distinct
         case _ => throw new IllegalArgumentException("merge.sql must be a single MERGE INTO statement")
       }
     }
+    Mapping(projected, written)
   }
 }

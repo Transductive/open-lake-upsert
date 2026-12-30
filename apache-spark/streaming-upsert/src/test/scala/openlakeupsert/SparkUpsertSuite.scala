@@ -25,6 +25,9 @@ class SparkUpsertSuite extends munit.FunSuite {
       "spark.sql.shuffle.partitions" -> "2",
       "spark.sql.catalog.lake" -> "org.apache.iceberg.spark.SparkCatalog",
       "spark.sql.catalog.lake.type" -> "hadoop",
+      "spark.sql.catalog.mirror" -> "org.apache.iceberg.spark.SparkCatalog",
+      "spark.sql.catalog.mirror.type" -> "hadoop",
+      "spark.sql.catalog.mirror.warehouse" -> dir.resolve("warehouse").toUri.toString,
       "spark.sql.catalog.lake.warehouse" -> dir.resolve("warehouse").toUri.toString
     )
   )
@@ -48,6 +51,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val job = config.copy(merge = Merge(Seq("customer id"), Seq("seq"),
       Some(SoftDelete("operation", Seq("D'EL")))))
     val statements = BatchSql.generate(job, rows.columns.toSeq, target)
+    assert(!statements.dedupe.contains("*") && !statements.merge.contains("*"))
     assert(statements.dedupe.contains("ROW_NUMBER() OVER event_order"))
     assert(statements.dedupe.contains("FIRST_VALUE("))
     assert(statements.merge.contains("USING `deduped_batch` AS s"))
@@ -101,24 +105,97 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(typeError.getMessage.contains("integer sequence or event timestamp"))
   }
 
+  test("different catalog aliases resolving to the same UUID cannot write or evolve the source") {
+    val target = "mirror.raw.customers"
+    val progress = dir.resolve("self-merge")
+    val before = Spark3Util.loadIcebergTable(spark, source)
+    val original = before.currentSnapshot()
+    val schemaId = before.schema().schemaId()
+    assertEquals(Spark3Util.loadIcebergTable(spark, target).uuid(), before.uuid())
+    val job = config.copy(stream = Stream(progress.toString, "availableNow", dropCheckpointWhenSinkRecreated = true),
+      dedupe = Dedupe(sql = Some("SELECT tenant, id, event_time, seq, is_deleted, name AS extra FROM {{batch}}")),
+      sink = Sink(Some(target), evolveSchema = true))
+    val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+    assert(error.getMessage.contains("source Iceberg table"), error.getMessage)
+    intercept[IllegalArgumentException] {
+      IcebergTables.checkSink(spark, IcebergTables.resolve(spark, target), before.uuid(),
+        java.util.UUID.randomUUID(), recover = true)
+    }
+    assert(!Files.exists(progress))
+    before.refresh()
+    assertEquals(before.currentSnapshot(), original)
+    assertEquals(before.schema().schemaId(), schemaId)
+  }
+
+  test("reject stars, unnamed expressions and ambiguous projections before sink creation") {
+    val target = "lake.raw.invalid_projection"
+    val progress = dir.resolve("invalid_projection")
+    val valid = "SELECT id, max(seq) AS seq FROM {{batch}} GROUP BY id"
+    val merge = "MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq"
+    def reject(query: String, statement: String, reason: String): Unit = {
+      val job = config.copy(stream = Stream(progress.toString, "availableNow"), sink = Sink(Some(target)),
+        dedupe = Dedupe(sql = Some(query)), merge = Merge(sql = Some(statement)))
+      val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+      assert(error.getMessage.toLowerCase.contains(reason.toLowerCase), error.getMessage)
+      assert(!spark.catalog.tableExists(target) && !Files.exists(progress))
+    }
+    Seq("SELECT * FROM {{batch}}", "SELECT b.* FROM {{batch}} b",
+      "SELECT * EXCEPT (tenant) FROM {{batch}}",
+      "SELECT struct(b.*) AS payload FROM {{batch}} b",
+      "WITH x AS (SELECT * FROM {{batch}}) SELECT id, seq FROM x",
+      "SELECT id, seq FROM (SELECT DISTINCT * FROM {{batch}}) x",
+      "SELECT id, seq FROM {{batch}} WHERE EXISTS (SELECT * FROM {{batch}})"
+    ).foreach(query => reject(query, merge, "wildcard"))
+    Seq(merge.replace("seq = s.seq", "*"), merge + " WHEN NOT MATCHED THEN INSERT *",
+      merge.replace("USING {{batch}}", "USING (SELECT b.* FROM {{batch}} b)"),
+      "WITH x AS (SELECT * FROM {{batch}}) " + merge.replace("{{batch}}", "x")
+    ).foreach(statement => reject(valid, statement, "wildcard"))
+    reject("SELECT id, max(seq) FROM {{batch}} GROUP BY id", merge, "alias")
+    reject("SELECT id, seq AS ID FROM {{batch}}", merge, "ambiguous")
+    reject("SELECT id, seq FROM {{batch}} UNION ALL TABLE {{batch}}", merge, "explicit select")
+    reject(valid, merge.replace("t.id =", "id ="), "ambiguous")
+    reject(valid, merge.replace("seq = s.seq", "seq = seq"), "ambiguous")
+    reject(valid, merge + ", t.SEQ = s.seq", "ambiguous")
+    reject(valid, merge + " WHEN NOT MATCHED THEN INSERT (id, ID) VALUES (s.id, s.seq)", "ambiguous")
+    reject("SELECT id, a.seq FROM {{batch}} a JOIN {{batch}} b ON a.id = b.id", merge, "ambiguous")
+  }
+
+  test("count, multiplication and literal asterisks are not column expansion") {
+    val query = """SELECT id, max(seq * 2) AS seq, count(*) AS total, '*' AS label
+                  |FROM {{batch}} /* SELECT * */ GROUP BY id""".stripMargin
+    val job = config.copy(merge = Merge(Seq("id"), Seq("seq")), dedupe = Dedupe(sql = Some(query)))
+    val sql = BatchSql.generate(job, Seq("id", "seq"), "lake.raw.preview_named")
+    assert(sql.merge.contains("s.`total`") && sql.merge.contains("s.`label`"))
+    assert(!sql.dedupe.contains("events.*"))
+    val input = spark.sql("SELECT 1 AS id, 3L AS seq")
+    input.createTempView("raw_batch")
+    try {
+      spark.sql(sql.dedupe)
+      assertEquals(spark.table("deduped_batch").collect().toList, List(Row(1, 6L, 1L, "*")))
+    } finally {
+      spark.catalog.dropTempView("raw_batch")
+      spark.catalog.dropTempView("deduped_batch")
+    }
+  }
+
   test("reject non-MERGE statements and misdirected MERGEs before creating a sink or checkpoint") {
     val target = "lake.raw.unsafe_sql"
     val progress = dir.resolve("unsafe_sql")
     val statements = Seq(
-      "SELECT * FROM {{batch}} UNION ALL SELECT * FROM {{sink}}",
-      "MERGE INTO other t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * -- {{sink}}",
-      "MERGE INTO {{sink}} t USING other s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * -- {{batch}}",
-      "WITH x AS (SELECT * FROM {{batch}}) MERGE INTO {{sink}} t USING other s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
+      "SELECT id FROM {{batch}} UNION ALL SELECT id FROM {{sink}}",
+      "MERGE INTO other t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq -- {{sink}}",
+      "MERGE INTO {{sink}} t USING other s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq -- {{batch}}",
+      "WITH x AS (SELECT id, seq FROM {{batch}}) MERGE INTO {{sink}} t USING other s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq"
     )
     statements.foreach { sql =>
       val job = config.copy(stream = Stream(progress.toString, "availableNow"), sink = Sink(Some(target)),
-        dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")), merge = Merge(sql = Some(sql)))
+        dedupe = Dedupe(sql = Some("SELECT DISTINCT id, seq FROM {{batch}}")), merge = Merge(sql = Some(sql)))
       val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
       assert(error.getMessage.contains("merge.sql"))
     }
     assert(!spark.catalog.tableExists(target))
     assert(!Files.exists(progress))
-    val valid = "WITH x AS (SELECT * FROM {{batch}}) MERGE INTO {{sink}} t USING x s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
+    val valid = "WITH x AS (SELECT id, seq FROM {{batch}}) MERGE INTO {{sink}} t USING x s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq"
     SqlValidation.validate(spark, config.copy(merge = Merge(sql = Some(valid))))
   }
 
@@ -129,7 +206,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       "DROP TABLE IF EXISTS {{sink}}",
       "CREATE TABLE lake.raw.wrong_table (id INT) USING iceberg -- {{sink}}",
       "CREATE TABLE {{sink}} (id INT) USING parquet",
-      "CREATE TABLE {{sink}} USING iceberg AS SELECT * FROM {{source}}",
+      "CREATE TABLE {{sink}} USING iceberg AS SELECT id FROM {{source}}",
       "CREATE TABLE {{sink}} (id INT) USING iceberg; SELECT 1"
     ).foreach { statement =>
       val job = config.copy(stream = Stream(progress.toString, "availableNow"),
@@ -169,10 +246,10 @@ class SparkUpsertSuite extends munit.FunSuite {
     invalid(job.copy(dedupe = Dedupe(sql = Some("SELECT id, name AS latest FROM {{batch}}"))), "latest")
     invalid(job.copy(merge = config.merge, dedupe = Dedupe()), "tenant")
     invalid(job.copy(merge = config.merge, sink = ddl("tenant INT, id INT").copy(evolveSchema = true),
-      dedupe = Dedupe(sql = Some("SELECT * EXCEPT (name) FROM {{batch}}"))), "name")
+      dedupe = Dedupe(sql = Some("SELECT tenant, id, name, seq, is_deleted FROM {{batch}}"))), "event_time")
     invalid(job.copy(sink = job.sink.copy(sortOrder = Seq("no_such_column DESC"))), "sink.sortOrder")
     invalid(job.copy(sink = Sink(Some(target), partitionBy = Seq("days(missing)"))), "sink.partitionBy")
-    invalid(job.copy(sink = Sink(Some(target))), "latest")
+    invalid(job.copy(sink = Sink(Some(target)), dedupe = Dedupe(sql = Some("SELECT id, seq FROM {{batch}}"))), "latest")
   }
 
   test("a rejected MERGE leaves pending additions and an existing sink untouched") {
@@ -181,7 +258,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.sql(s"CREATE TABLE $target (id INT, tenant INT) USING iceberg")
     val job = config.copy(stream = Stream(progress.toString, "availableNow"),
       sink = Sink(Some(target), evolveSchema = true),
-      dedupe = Dedupe(sql = Some("SELECT * EXCEPT (event_time) FROM {{batch}}")))
+      dedupe = Dedupe(sql = Some("SELECT tenant, id, name, seq, is_deleted FROM {{batch}}")))
     val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
     assert(error.getMessage.contains("event_time"), error.getMessage)
     spark.catalog.refreshTable(target)
@@ -290,10 +367,10 @@ class SparkUpsertSuite extends munit.FunSuite {
         sortOrder = Seq("seq DESC")), merge = Merge(Seq("id"), sql = Some(
         "MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq")),
       dedupe = Dedupe(orderBy = Seq("seq")))
-    val schema = spark.table(source).schema
+    val initial = IcebergTables.refresh(spark, IcebergTables.resolve(spark, source))
     var checks = 0
-    IcebergTables.prepare(spark, job, IcebergTables.resolve(spark, source), schema,
-      IcebergTables.resolve(spark, target), _ => {
+    IcebergTables.prepare(spark, job, IcebergTables.resolve(spark, source), initial,
+      IcebergTables.resolve(spark, target), initial.schema, None, _ => {
         checks += 1
         if (checks == 1) {
           spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg")
@@ -341,8 +418,8 @@ class SparkUpsertSuite extends munit.FunSuite {
       dedupe = Dedupe(orderBy = Seq("seq")),
       merge = Merge(primaryKeys = Seq("id"), sql = Some(
         """MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id
-          |WHEN MATCHED AND s.seq < t.seq THEN UPDATE SET *
-          |WHEN NOT MATCHED THEN INSERT *""".stripMargin))
+          |WHEN MATCHED AND s.seq < t.seq THEN UPDATE SET seq = s.seq
+          |WHEN NOT MATCHED THEN INSERT (id, seq) VALUES (s.id, s.seq)""".stripMargin))
     )
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
     spark.sql(s"INSERT INTO $events VALUES (1, 3)")
@@ -355,11 +432,11 @@ class SparkUpsertSuite extends munit.FunSuite {
   test("a generated MERGE with custom dedupe compares the full ordering across batches") {
     val target = "lake.raw.ordered_custom"
     val job = config.copy(merge = Merge(Seq("id"), Seq("event_time", "seq")),
-      dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")))
+      dedupe = Dedupe(sql = Some("SELECT DISTINCT id, name, event_time, seq FROM {{batch}}")))
     spark.sql(s"CREATE TABLE $target (id INT, name STRING, event_time TIMESTAMP, seq INT) USING iceberg")
     val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
     def write(batchId: Long, values: String): Unit = {
-      val batch = spark.sql(s"SELECT * FROM VALUES $values AS events(id, name, event_time, seq)")
+      val batch = spark.sql(s"SELECT id, name, event_time, seq FROM VALUES $values AS events(id, name, event_time, seq)")
       writer.upsert(batch, batchId)
     }
     val initial = "(1, 'Alice', TIMESTAMP '2026-01-02', 2)"
@@ -369,6 +446,71 @@ class SparkUpsertSuite extends munit.FunSuite {
     assertEquals(spark.table(target).select("name").collect().toList, List(Row("Alice")))
     write(3L, "(1, 'Alicia', TIMESTAMP '2026-01-02', 3)")
     assertEquals(spark.table(target).select("name").collect().toList, List(Row("Alicia")))
+  }
+
+  test("a live replacement stops before the next MERGE or checkpoint commit by default") {
+    val events = "lake.raw.replaced_while_running"
+    val target = events + "_streaming_upsert"
+    val checkpoint = dir.resolve("live_replacement")
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    val job = config.copy(source = Source(events), stream = Stream(checkpoint.toString, "500 milliseconds"),
+      merge = Merge(Seq("id"), Seq("seq")))
+    val query = SparkUpsert.start(spark, job)
+    try {
+      query.processAllAvailable()
+      val next = query.lastProgress.batchId + 1
+      spark.sql(s"DROP TABLE $target")
+      spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg")
+      spark.sql(s"INSERT INTO $events VALUES (2, 1)")
+      val error = intercept[org.apache.spark.sql.streaming.StreamingQueryException](query.awaitTermination(45000L))
+      assert(error.getMessage.contains("dropCheckpointWhenSinkRecreated"), error.getMessage)
+      assert(!Files.exists(checkpoint.resolve("commits").resolve(next.toString)))
+      spark.catalog.refreshTable(target)
+      assert(spark.table(target).isEmpty)
+    } finally if (query.isActive) query.stop()
+  }
+
+  test("opt-in live recovery replays all rows for a missing and a replaced sink") {
+    val events = "lake.raw.live_replay"
+    val target = events + "_streaming_upsert"
+    val checkpoint = dir.resolve("live_replay")
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    val job = config.copy(source = Source(events), merge = Merge(Seq("id"), Seq("seq")),
+      stream = Stream(checkpoint.toString, "500 milliseconds", dropCheckpointWhenSinkRecreated = true, maxRestarts = 1))
+    val worker = new FutureTask[Unit](() => SparkUpsert.run(spark, job))
+    val thread = new Thread(worker, "replay-test")
+    thread.setDaemon(true)
+    thread.start()
+    def awaitRows(count: Int): String = {
+      val deadline = 30.seconds.fromNow
+      while (deadline.hasTimeLeft()) {
+        if (worker.isDone) worker.get()
+        if (spark.catalog.tableExists(target)) {
+          spark.catalog.refreshTable(target)
+          val rows = spark.table(target).orderBy("id").collect().toList
+          if (rows == (1 to count).map(n => Row(n, 1L)).toList)
+            return Files.readString(checkpoint.resolve("metadata"))
+        }
+        Thread.sleep(250)
+      }
+      fail(s"Expected $count rows after replay")
+    }
+    try {
+      val original = awaitRows(1)
+      spark.sql(s"DROP TABLE $target")
+      spark.sql(s"INSERT INTO $events VALUES (2, 1)")
+      val replay = awaitRows(2)
+      assertNotEquals(replay, original)
+      spark.sql(s"DROP TABLE $target")
+      spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg")
+      spark.sql(s"INSERT INTO $events VALUES (3, 1)")
+      assertNotEquals(awaitRows(3), replay)
+    } finally {
+      spark.streams.active.foreach(_.stop())
+      worker.get(15, TimeUnit.SECONDS)
+    }
   }
 
   test("a missing or replaced sink needs explicit checkpoint recovery, then resumes normally") {
@@ -428,7 +570,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
 
     def write(batchId: Long, values: String): Unit = {
-      val batch = spark.sql(s"SELECT * FROM VALUES $values AS events(id, name, seq, op)")
+      val batch = spark.sql(s"SELECT id, name, seq, op FROM VALUES $values AS events(id, name, seq, op)")
       writer.upsert(batch, batchId)
     }
 
@@ -444,7 +586,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val target = "lake.raw.tied_events"
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
     spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
-    val rows = spark.sql("""SELECT * FROM VALUES (1, 1, false), (1, 1, true),
+    val rows = spark.sql("""SELECT id, seq, deleted FROM VALUES (1, 1, false), (1, 1, true),
                            | (2, 1, true), (2, 2, false), (2, 2, false) AS events(id, seq, deleted)""".stripMargin)
     val writer = new SparkUpsert.BatchWriter(job, rows.columns.toSeq, target)
     writer.upsert(rows, batchId = 0L)
@@ -457,7 +599,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
     def rejected(c: Config, values: String, reason: String): Unit = {
-      val rows = spark.sql(s"SELECT * FROM VALUES $values AS src(id, seq, deleted)")
+      val rows = spark.sql(s"SELECT id, seq, deleted FROM VALUES $values AS src(id, seq, deleted)")
       val writer = new SparkUpsert.BatchWriter(c, rows.columns.toSeq, target)
       var cause: Throwable = intercept[Exception](writer.upsert(rows, batchId = 0L))
       while (cause.getCause != null) cause = cause.getCause
@@ -467,7 +609,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
     }
     rejected(job, "(1, CAST(NULL AS INT), true)", "Null soft-delete sequence")
-    val custom = job.copy(dedupe = Dedupe(sql = Some("SELECT * FROM {{batch}}")))
+    val custom = job.copy(dedupe = Dedupe(sql = Some("SELECT id, seq, deleted FROM {{batch}}")))
     rejected(custom, "(1, 1, false), (1, 2, true)", "multiple rows per key")
   }
 
@@ -567,6 +709,23 @@ class SparkUpsertSuite extends munit.FunSuite {
     }
   }
 
+  test("custom projection drives generated MERGE and only named fields evolve") {
+    val events = "lake.raw.projected_events"
+    val target = events + "_streaming_upsert"
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT, raw_label STRING, internal_code INT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1, 'Alice', 10)")
+    val job = config.copy(source = Source(events), stream = Stream(dir.resolve("projected").toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq")), sink = Sink(evolveSchema = true),
+      dedupe = Dedupe(sql = Some("SELECT id, seq, raw_label AS label FROM {{batch}}")))
+    drain(job)
+    assertEquals(spark.table(target).columns.toList, List("id", "seq", "label"))
+    spark.sql(s"INSERT INTO $events VALUES (1, 2, 'Alicia', 11)")
+    val renamed = "SELECT id, seq, raw_label AS label, length(raw_label) AS size FROM {{batch}}"
+    drain(job.copy(dedupe = Dedupe(sql = Some(renamed))))
+    assertEquals(spark.table(target).columns.toList, List("id", "seq", "label", "size"))
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 2L, "Alicia", 6)))
+  }
+
   test("custom sink, dedupe and merge SQL can project a different schema without configured keys") {
     val events = "lake.raw.changes"
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
@@ -574,13 +733,21 @@ class SparkUpsertSuite extends munit.FunSuite {
     val job = config.copy(
       source = Source(events),
       stream = Stream(dir.resolve("custom").toString, "availableNow"),
-      sink = Sink(Some("lake.raw.custom"), Some("CREATE TABLE {{sink}} (id INT, latest BIGINT) USING iceberg")),
-      dedupe = Dedupe(sql = Some("SELECT id, max(seq) AS latest FROM {{batch}} GROUP BY id")),
+      sink = Sink(Some("lake.raw.custom"), Some("CREATE TABLE {{sink}} (id INT, latest BIGINT) USING iceberg"),
+        evolveSchema = true),
+      dedupe = Dedupe(sql = Some("SELECT id, max(seq) AS latest, count(*) AS ignored FROM {{batch}} GROUP BY id")),
       merge = Merge(sql = Some("""MERGE INTO {{sink}} t USING {{batch}} s ON s.id = t.id
-                               |WHEN MATCHED THEN UPDATE SET *
-                               |WHEN NOT MATCHED THEN INSERT *""".stripMargin))
+                               |WHEN MATCHED THEN UPDATE SET latest = s.latest
+                               |WHEN NOT MATCHED THEN INSERT (id, latest) VALUES (s.id, s.latest)""".stripMargin))
     )
     drain(job)
+    assertEquals(spark.table("lake.raw.custom").columns.toList, List("id", "latest"))
     assertEquals(spark.table("lake.raw.custom").collect().toList, List(Row(1, 8L)))
+    spark.sql(s"INSERT INTO $events VALUES (1, 12)")
+    val query = "SELECT id, max(seq) AS latest, min(seq) AS low, count(*) AS ignored FROM {{batch}} GROUP BY id"
+    val update = job.merge.sql.get.replace("SET latest = s.latest", "SET latest = s.latest, t.low = s.low")
+    drain(job.copy(dedupe = Dedupe(sql = Some(query)), merge = Merge(sql = Some(update))))
+    assertEquals(spark.table("lake.raw.custom").columns.toList, List("id", "latest", "low"))
+    assertEquals(spark.table("lake.raw.custom").collect().toList, List(Row(1, 12L, 12L)))
   }
 }

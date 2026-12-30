@@ -2,8 +2,8 @@ package openlakeupsert
 
 import java.util.UUID
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
-import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog, TableInfo}
+import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
+import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableInfo}
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType}
 import org.slf4j.LoggerFactory
 
@@ -29,7 +29,11 @@ private[openlakeupsert] object IcebergTables {
     }
   }
 
-  final case class TableState(uuid: UUID, schema: StructType)
+  final class TableState(table: Table) {
+    val uuid: UUID = UUID.fromString(table.id())
+    // A live sink check only needs its identity.
+    lazy val schema: StructType = new TableInfo.Builder().withColumns(table.columns()).build().schema()
+  }
 
   def refresh(spark: SparkSession, ref: TableRef): TableState = {
     val catalog = spark.sessionState.catalogManager.catalog(ref.catalog) match {
@@ -40,20 +44,41 @@ private[openlakeupsert] object IcebergTables {
     val table = catalog.loadTable(ref.id)
     require("iceberg".equalsIgnoreCase(table.properties().get(TableCatalog.PROP_PROVIDER)),
       s"Expected an Iceberg table at ${ref.sql}")
-    val schema = new TableInfo.Builder().withColumns(table.columns()).build().schema()
-    TableState(UUID.fromString(table.id()), schema)
+    new TableState(table)
   }
 
-  def prepare(spark: SparkSession, config: Config, source: TableRef, fields: StructType,
-              sink: TableRef, verify: Option[StructType] => Unit): Unit = {
+  private def requireDistinct(sourceId: UUID, sinkId: UUID, sink: TableRef): Unit =
+    require(sourceId != sinkId, s"Sink ${sink.sql} is the source Iceberg table (UUID $sourceId). Refusing to write")
+
+  private def lookupSink(spark: SparkSession, sink: TableRef, sourceId: UUID): Option[TableState] = {
+    val table = try refresh(spark, sink) catch { case _: NoSuchTableException => return None }
+    requireDistinct(sourceId, table.uuid, sink)
+    Some(table)
+  }
+
+  def checkSink(spark: SparkSession, sink: TableRef, sourceId: UUID, expected: UUID, recover: Boolean): Unit = {
+    val reason = lookupSink(spark, sink, sourceId) match {
+      case Some(current) if current.uuid == expected => return
+      case Some(current) => s"Sink ${sink.sql} was replaced (expected $expected, found ${current.uuid})"
+      case None => s"Sink ${sink.sql} is missing"
+    }
+    if (recover) throw new RetryableCondition.SinkChanged(reason)
+    throw new IllegalStateException(
+      s"$reason. Stopped before MERGE. Use a fresh checkpoint or set stream.dropCheckpointWhenSinkRecreated: true to replay")
+  }
+
+  def prepare(spark: SparkSession, config: Config, source: TableRef, initial: TableState,
+              sink: TableRef, projected: StructType, written: Option[Seq[String]],
+              verify: Option[StructType] => Unit): UUID = {
     require(!source.sql.equalsIgnoreCase(sink.sql), "Source and sink must be different tables")
 
+    val sourceFields = initial.schema
     val merge = config.merge
     val referenced = merge.primaryKeys ++ config.orderBy ++ merge.softDelete.map(_.column)
-    val unknown = referenced.distinct.filterNot(fields.fieldNames.contains)
+    val unknown = referenced.distinct.filterNot(sourceFields.fieldNames.contains)
     require(unknown.isEmpty, s"Unknown columns in ${source.sql}: ${unknown.mkString(", ")}")
     if (merge.softDelete.isDefined) {
-      val leading = fields(config.orderBy.head)
+      val leading = sourceFields(config.orderBy.head)
       leading.dataType match {
         case ByteType | ShortType | IntegerType | LongType | TimestampType | TimestampNTZType => ()
         case decimal: DecimalType if decimal.scale == 0 => ()
@@ -63,26 +88,29 @@ private[openlakeupsert] object IcebergTables {
     }
 
     val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration)
+    val sameName = spark.sessionState.conf.resolver
+    val evolvable = projected.filter(field => written.forall(_.exists(sameName(_, field.name))))
 
     def validateTarget(existing: StructType, preview: Boolean): Seq[StructField] = {
       val missingKeys = merge.primaryKeys.filterNot(existing.fieldNames.contains)
       require(missingKeys.isEmpty, s"Missing primary key columns in ${sink.sql}: ${missingKeys.mkString(", ")}")
-      val required = if (merge.sql.isDefined) merge.primaryKeys else fields.fieldNames.toSeq
+      val required = if (merge.sql.isDefined) merge.primaryKeys else projected.fieldNames.toSeq
       required.filter(existing.fieldNames.contains).foreach { name =>
-        require(DataType.equalsIgnoreNullability(fields(name).dataType, existing(name).dataType),
+        val expected = if (merge.primaryKeys.contains(name)) sourceFields(name) else projected(name)
+        require(DataType.equalsIgnoreNullability(expected.dataType, existing(name).dataType),
           s"Incompatible column '$name' in ${sink.sql}")
       }
       val missing = required.filterNot(existing.fieldNames.contains)
       require(missing.isEmpty || config.sink.evolveSchema,
         s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
       val additions = if (!config.sink.evolveSchema) Seq.empty else
-        fields.filterNot(field => existing.fieldNames.contains(field.name)).map(_.copy(nullable = true)).toSeq
+        evolvable.filterNot(field => existing.fieldNames.exists(sameName(_, field.name))).map(_.copy(nullable = true)).toSeq
       val proposed = Option.when(preview || additions.nonEmpty)(StructType(existing.toSeq ++ additions))
       SqlValidation.checking(s"dedupe / MERGE for ${sink.sql}")(verify(proposed))
       additions
     }
 
-    if (!spark.catalog.tableExists(sink.sql)) {
+    val target = lookupSink(spark, sink, initial.uuid).getOrElse {
       val options = config.sink
       val sql = options.createSql match {
         case Some(ddl) =>
@@ -90,20 +118,23 @@ private[openlakeupsert] object IcebergTables {
             log.warn("sink.createSql controls PARTITIONED BY, format-version and write.merge.mode")
           }
           SqlValidation.renderCreate(spark, ddl, source, sink)
-        case None => autoCreateSql(sink, fields, options)
+        case None => autoCreateSql(sink, projected, options)
       }
-      createWithSpark(spark, options, sql, sink, checkpoint, schema => validateTarget(schema, preview = true))
+      createWithSpark(spark, options, sql, sink, initial.uuid, checkpoint, schema => validateTarget(schema, preview = true))
+      // A concurrent creator may have published a different table.
+      lookupSink(spark, sink, initial.uuid).getOrElse(
+        throw new IllegalStateException(s"Sink ${sink.sql} is missing after CREATE TABLE"))
     }
 
-    // Check the catalog's actual schema, including when another writer won the create.
-    val target = refresh(spark, sink)
     val additions = validateTarget(target.schema, preview = false)
     checkpoint.bind(sink.sql, target.uuid)
     if (additions.nonEmpty) {
+      checkSink(spark, sink, initial.uuid, target.uuid, recover = false)
       spark.sql(s"ALTER TABLE ${sink.sql} ADD COLUMNS (${StructType(additions).toDDL})")
       spark.catalog.refreshTable(sink.sql)
       SqlValidation.checking(s"dedupe / MERGE for ${sink.sql}")(verify(None))
     }
+    target.uuid
   }
 
   private def autoCreateSql(sink: TableRef, fields: StructType, options: Sink): String = {
@@ -120,7 +151,7 @@ private[openlakeupsert] object IcebergTables {
   }
 
   private def createWithSpark(spark: SparkSession, options: Sink, sql: String, sink: TableRef,
-                              checkpoint: Checkpoint, validate: StructType => Unit): Unit = {
+                              sourceId: UUID, checkpoint: Checkpoint, validate: StructType => Unit): Unit = {
     val setting = if (options.createSql.isDefined) "sink.createSql"
       else if (options.partitionBy.nonEmpty) "sink.partitionBy"
       else "automatic sink schema"
@@ -146,6 +177,7 @@ private[openlakeupsert] object IcebergTables {
     }
 
     orderSql.foreach { alter =>
+      requireDistinct(sourceId, refresh(spark, sink).uuid, sink)
       try spark.sql(alter)
       catch {
         case NonFatal(e) => throw new IllegalStateException(

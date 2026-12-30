@@ -19,9 +19,10 @@ object SparkUpsert {
 
   def start(spark: SparkSession, config: Config): StreamingQuery = {
     config.validate()
-    SqlValidation.validate(spark, config)
+    val mapping = SqlValidation.validate(spark, config)
     val source = IcebergTables.resolve(spark, config.source.table)
     val initial = IcebergTables.refresh(spark, source)
+    val sourceId = initial.uuid
     val schema = initial.schema
     val trigger = config.stream.trigger match {
       case "availableNow" => Trigger.AvailableNow()
@@ -31,8 +32,9 @@ object SparkUpsert {
     require(DataType.equalsIgnoreNullability(input.schema, schema),
       "Stream projection differs from the refreshed source schema")
     val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
-    val writer = new BatchWriter(config, input.columns.toSeq, sink.sql)
-    IcebergTables.prepare(spark, config, source, schema, sink, target =>
+    val writer = new BatchWriter(config, input.columns.toSeq, sink.sql, mapping)
+    val projected = SqlValidation.checking("dedupe.sql")(writer.projectedSchema(spark, schema))
+    val sinkId = IcebergTables.prepare(spark, config, source, initial, sink, projected, mapping.written, target =>
       writer.verify(spark, input.schema, sink, target))
 
     input.writeStream
@@ -41,9 +43,11 @@ object SparkUpsert {
       .foreachBatch { (batch: DataFrame, batchId: Long) =>
         // The stream projection is fixed at analysis time. Never checkpoint a stale projection.
         val current = IcebergTables.refresh(batch.sparkSession, source)
-        require(initial.uuid == current.uuid, s"Source ${source.sql} was replaced during streaming")
+        require(sourceId == current.uuid, s"Source ${source.sql} was replaced during streaming")
         validateProjection(schema, current.schema, config.sink.evolveSchema)
-        writer.upsert(batch, batchId)
+        writer.upsert(batch, batchId, () =>
+          IcebergTables.checkSink(batch.sparkSession, sink, sourceId, sinkId,
+            config.stream.dropCheckpointWhenSinkRecreated))
       }
       .start()
   }
@@ -61,12 +65,31 @@ object SparkUpsert {
   }
 
   // Each query has a fixed projection. A schema restart creates a new writer.
-  private[openlakeupsert] final class BatchWriter(config: Config, columns: Seq[String], sink: String)
+  private[openlakeupsert] final class BatchWriter(config: Config, columns: Seq[String], sink: String,
+                                                  mapping: SqlValidation.Mapping)
       extends Serializable {
+    def this(config: Config, columns: Seq[String], sink: String) =
+      this(config, columns, sink, SqlValidation.preview(config))
+
     private val suffix = UUID.randomUUID().toString.replace("-", "")
     private val input = "raw_batch_" + suffix
     private val output = "deduped_batch_" + suffix
-    private val sql = BatchSql.generate(config, columns, sink, input, output)
+    private val sql = BatchSql.build(config, columns, sink, input, output, mapping)
+
+    def projectedSchema(spark: SparkSession, schema: StructType): StructType = mapping.projected match {
+      case None => schema
+      case Some(names) =>
+        val empty = spark.createDataFrame(java.util.Collections.emptyList[org.apache.spark.sql.Row](), schema)
+        withDeduped(empty) {
+          // Only user-selected fields belong to the sink. Exclude the soft-delete helper.
+          val result = spark.table(output).schema
+          val fields = if (config.merge.softDelete.isDefined) result.fields.dropRight(1) else result.fields
+          val sameName = spark.sessionState.conf.resolver
+          require(fields.length == names.size && fields.zip(names).forall { case (f, n) => sameName(f.name, n) },
+            "Specify each output column explicitly and give computed columns an alias")
+          StructType(fields)
+        }
+    }
 
     def verify(spark: SparkSession, schema: StructType, ref: TableRef, target: Option[StructType]): Unit = {
       val empty = spark.createDataFrame(java.util.Collections.emptyList[org.apache.spark.sql.Row](), schema)
@@ -75,16 +98,17 @@ object SparkUpsert {
       }
     }
 
-    def upsert(batch: DataFrame, batchId: Long): Unit = {
+    def upsert(batch: DataFrame, batchId: Long, beforeMerge: () => Unit = () => ()): Unit = {
       sqlLog.info("Batch {} deduplication for {}\n{}", Long.box(batchId), sink, sql.dedupe)
       withDeduped(batch) {
+        beforeMerge()
         sqlLog.info("Batch {} merge for {}\n{}", Long.box(batchId), sink, sql.merge)
         batch.sparkSession.sql(sql.merge)
         ()
       }
     }
 
-    private def withDeduped(batch: DataFrame)(run: => Unit): Unit = {
+    private def withDeduped[A](batch: DataFrame)(run: => A): A = {
       val spark = batch.sparkSession
       batch.createTempView(input)
       try {

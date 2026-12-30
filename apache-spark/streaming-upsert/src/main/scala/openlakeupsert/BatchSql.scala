@@ -16,19 +16,25 @@ object BatchSql {
       outputView: String = "deduped_batch"
   ): BatchSql = {
     config.validate()
+    build(config, columns, sink, inputView, outputView, SqlValidation.preview(config))
+  }
+
+  private[openlakeupsert] def build(config: Config, columns: Seq[String], sink: String,
+      inputView: String, outputView: String, mapping: SqlValidation.Mapping): BatchSql = {
+    val projected = mapping.projected.getOrElse(columns)
     // Keep helper names readable without shadowing a source column.
     var prefix = "__olu_"
-    while (columns.exists(_.regionMatches(true, 0, prefix, 0, prefix.length))) prefix += "_"
+    while ((columns ++ projected).exists(_.regionMatches(true, 0, prefix, 0, prefix.length))) prefix += "_"
     val active = prefix + "latest_active"
     val input = quote(inputView)
     val output = quote(outputView)
     val query = config.dedupe.sql match {
-      case Some(sql) => customQuery(config, sql, input, active, prefix + "count")
-      case None => rankedQuery(config, input, active, prefix + "rank")
+      case Some(sql) => customQuery(config, sql, input, columns, projected, active, prefix + "count")
+      case None => rankedQuery(config, input, columns, active, prefix + "rank")
     }
     val merge = config.merge.sql match {
       case Some(sql) => sql.replace("{{sink}}", sink).replace("{{batch}}", output)
-      case None => MergeSql.generate(config, columns, sink, output, active)
+      case None => MergeSql.generate(config, projected, sink, output, active)
     }
     BatchSql(s"CREATE TEMPORARY VIEW $output AS\n$query", merge)
   }
@@ -36,12 +42,15 @@ object BatchSql {
   private def nulls(names: Seq[String]): String =
     names.map(name => s"${quote(name)} IS NULL").mkString(" OR ")
 
-  private def checkedInput(config: Config, input: String): String = {
+  private def selectList(columns: Seq[String], prefix: String = ""): String =
+    columns.map(name => prefix + quote(name)).mkString(", ")
+
+  private def checkedInput(config: Config, input: String, columns: Seq[String]): String = {
     val versionCheck = config.merge.softDelete.map { _ =>
       s"\n    WHEN ${nulls(config.orderBy)} THEN raise_error('Null soft-delete sequence or event time')"
     }.getOrElse("")
     s"""checked_input AS (
-       |  SELECT *
+       |  SELECT ${selectList(columns)}
        |  FROM $input
        |  WHERE CASE
        |    WHEN ${nulls(config.merge.primaryKeys)} THEN raise_error('Null primary key in upsert batch')$versionCheck
@@ -50,54 +59,55 @@ object BatchSql {
        |)""".stripMargin
   }
 
-  private def activeRow(marker: SoftDelete): String = {
+  private def activeRow(marker: SoftDelete, columns: Seq[String]): String = {
     val values = marker.values.map(value => Literal(value).sql).mkString(", ")
     val deleted = s"CAST(${quote(marker.column)} AS STRING) IN ($values)"
-    s"CASE WHEN NOT COALESCE($deleted, FALSE) THEN STRUCT(events.*) END"
+    s"CASE WHEN NOT COALESCE($deleted, FALSE) THEN STRUCT(${selectList(columns, "events.")}) END"
   }
 
-  private def rankedQuery(config: Config, input: String, active: String, rank: String): String = {
+  private def rankedQuery(config: Config, input: String, columns: Seq[String], active: String, rank: String): String = {
     val keys = config.merge.primaryKeys.map(quote).mkString(", ")
     val sort = config.orderBy.map(name => s"${quote(name)} DESC NULLS LAST").mkString(", ")
     val window = s"PARTITION BY $keys ORDER BY $sort"
     val payload = config.merge.softDelete.map { marker =>
       s""",
-         |    FIRST_VALUE(${activeRow(marker)}) IGNORE NULLS
+         |    FIRST_VALUE(${activeRow(marker, columns)}) IGNORE NULLS
          |      OVER ($window
          |            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS $active""".stripMargin
     }.getOrElse("")
 
-    s"""WITH ${checkedInput(config, input)},
+    s"""WITH ${checkedInput(config, input, columns)},
        |ranked AS (
-       |  SELECT events.*,
+       |  SELECT ${selectList(columns, "events.")},
        |    ROW_NUMBER() OVER event_order AS $rank$payload
        |  FROM checked_input AS events
        |  WINDOW event_order AS ($window)
        |)
-       |SELECT * EXCEPT ($rank)
+       |SELECT ${selectList(columns ++ config.merge.softDelete.map(_ => active))}
        |FROM ranked
        |WHERE $rank = 1""".stripMargin
   }
 
-  private def customQuery(config: Config, sql: String, input: String, active: String, count: String): String = {
+  private def customQuery(config: Config, sql: String, input: String, columns: Seq[String],
+                          projected: Seq[String], active: String, count: String): String = {
     val keys = config.merge.primaryKeys
     if (keys.isEmpty) return sql.replace("{{batch}}", input)
 
     val query = sql.trim.stripSuffix(";").replace("{{batch}}", "checked_input")
-    val payload = config.merge.softDelete.map(marker => s",\n    ${activeRow(marker)} AS $active").getOrElse("")
+    val payload = config.merge.softDelete.map(marker => s",\n    ${activeRow(marker, projected)} AS $active").getOrElse("")
     val versionCheck = config.merge.softDelete.map { _ =>
       s"\n  WHEN ${nulls(config.orderBy)} THEN raise_error('Null version after dedupe.sql')"
     }.getOrElse("")
-    s"""WITH ${checkedInput(config, input)},
+    s"""WITH ${checkedInput(config, input, columns)},
        |custom_rows AS (
        |$query
        |),
        |counted AS (
-       |  SELECT events.*$payload,
-       |    COUNT(*) OVER (PARTITION BY ${keys.map(quote).mkString(", ")}) AS $count
+       |  SELECT ${selectList(projected, "events.")}$payload,
+       |    COUNT(1) OVER (PARTITION BY ${keys.map(quote).mkString(", ")}) AS $count
        |  FROM custom_rows AS events
        |)
-       |SELECT * EXCEPT ($count)
+       |SELECT ${selectList(projected ++ config.merge.softDelete.map(_ => active))}
        |FROM counted
        |WHERE CASE
        |  WHEN ${nulls(keys)} THEN raise_error('Null primary key after dedupe.sql')$versionCheck

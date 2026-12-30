@@ -36,7 +36,7 @@ how Spark gets the table definition by setting or omitting `sink.createSql`.
 
 | Configuration | What Spark does |
 | --- | --- |
-| Omit `sink.createSql` (default) | Generate and execute `CREATE TABLE` from the source schema and optional sink settings. |
+| Omit `sink.createSql` (default) | Generate and execute `CREATE TABLE` from the source schema or the named output of `dedupe.sql`, plus optional sink settings. |
 | Supply `sink.createSql` | Execute your [Iceberg DDL](#supply-a-full-iceberg-create-table). |
 
 With no `sink` block, the example creates `lake.raw.customers_streaming_upsert`
@@ -110,6 +110,35 @@ This checks SQL and schema compatibility. Row values, uniqueness after custom
 de-duplication and the behavior of custom conditions still depend on the data.
 See the [complete custom SQL example](apache-spark/streaming-upsert/examples/custom.yaml).
 
+### Name columns explicitly
+
+Generated SQL lists every column. In custom SQL, give each computed expression
+an alias, use distinct output names, and qualify any reference that could resolve
+to more than one input. For example, use `ON t.id = s.id` when both sides have
+an `id`. Each UPDATE or INSERT clause can write a given column only once.
+
+```yaml
+dedupe:
+  sql: |
+    SELECT id, max(seq) AS latest FROM {{batch}} GROUP BY id
+merge:
+  sql: |
+    MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id
+    WHEN MATCHED AND s.latest > t.latest THEN UPDATE SET latest = s.latest
+    WHEN NOT MATCHED THEN INSERT (id, latest) VALUES (s.id, s.latest)
+```
+
+Spark checks the SQL before sink creation or checkpoint changes. Wildcard expansion
+is rejected even inside a CTE, subquery or function. This includes `SELECT *`,
+`b.*`, `* EXCEPT`, `struct(b.*)`, `UPDATE SET *` and `INSERT *`. You can still use
+`count(*) AS total`, multiplication and string literals containing asterisks.
+
+Here Spark creates `id` and `latest`. With `sink.evolveSchema: true`, only
+projected fields are eligible for addition. A custom MERGE further limits
+additions to matching top-level names in its UPDATE or INSERT targets.
+Raw `seq` and internal helper columns stay out of this sink. For a rename
+inside the MERGE itself, declare the destination column in the sink schema.
+
 ### How MERGE verification works
 
 `BatchWriter.verify` binds the stream schema to an empty DataFrame and runs the
@@ -181,14 +210,20 @@ println(sql.merge)
 
 Spark checkpoints track source progress. Reusing old offsets with an empty table would
 skip earlier events. The job records the destination's Iceberg UUID in the checkpoint.
-If the sink is missing or its UUID changes, startup logs a warning and stops by default.
+The job checks the sink at startup and immediately before each MERGE. A missing
+or replaced sink stops the job by default, leaving the interrupted batch uncommitted.
 Older checkpoints acquire a UUID on their first start against an existing sink.
+
+The source and sink must have different Iceberg UUIDs, even across catalog aliases.
+Pointing both names at the same table always fails, regardless of recovery settings.
+These checks do not lock the catalog. Coordinate table replacements with the writer.
 
 To rebuild, set `stream.dropCheckpointWhenSinkRecreated: true`. The job moves the
 dedicated checkpoint directory to `<checkpoint>.previous-<uuid>` and starts fresh at
 the original path. It replays the append snapshots available under the configured
 source options. Ensure the source still retains the required history. Subsequent
-starts against the same sink resume normally.
+starts against the same sink resume normally. During streaming, the CLI uses
+the [restart budget](#automatic-restarts) to run this recovery.
 
 ### Soft deletes
 
@@ -270,7 +305,7 @@ it in cluster mode. `${NAME}` expands inside YAML values using the driver's envi
 Supply catalog, authentication and filesystem settings through the `spark` map or
 Spark submit configuration. For S3 checkpoints, use a cluster with the S3A connector.
 
-## Restart on added columns
+## Automatic restarts
 
 ```yaml
 stream:
@@ -283,10 +318,14 @@ sink:
 Spark fixes the input projection when a stream starts. If the source gains
 top-level columns, the pipeline's own validation stops the batch before MERGE
 so the checkpoint cannot advance with a stale projection. With evolution enabled,
-`RetryableCondition.ColumnsAdded` is the only condition that authorizes a restart.
+`RetryableCondition.ColumnsAdded` requests a restart.
 The CLI uses `SparkUpsert.run` to reopen the query on the same Spark session and
-checkpoint, refresh the schema, regenerate both SQL statements, and apply a
-verified `ALTER TABLE ... ADD COLUMNS`. The interrupted batch is replayed.
+checkpoint, refresh the schema, regenerate both SQL statements and apply a
+verified `ALTER TABLE ... ADD COLUMNS` if needed. The interrupted batch is replayed.
+
+The other retryable condition is `RetryableCondition.SinkChanged`. It requires
+`stream.dropCheckpointWhenSinkRecreated: true` and triggers
+[checkpoint archival and replay](#recovering-a-missing-or-replaced-sink).
 
 `stream.maxRestarts` defaults to 3 retries after the initial start. Zero disables
 automatic restarts. A completed micro-batch restores the full budget. Idle
@@ -320,9 +359,10 @@ callers that manage its lifecycle themselves.
 - [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml) can replace either step.
   `dedupe.sql` must query `{{batch}}` and return at most one row per key. The job checks
   this when keys are configured. A custom query owns the winner selection and payload
-  projection. When using `dedupe.sql` with a generated MERGE, preserve the source
-  column names and set `merge.orderBy` explicitly. Ordering inside the query
-  only applies to that batch.
+  projection. With a generated MERGE, retain the configured keys, ordering
+  fields and soft-delete marker under their source names. Name the remaining
+  outputs explicitly and set `merge.orderBy`. Ordering inside the query only
+  applies to that batch.
 - Spark parses custom SQL before creating the sink or starting the stream.
   `merge.sql` must be one `MERGE INTO {{sink}}` using the deduplicated `{{batch}}`.
   Your `WHEN MATCHED` conditions decide whether older events can overwrite newer

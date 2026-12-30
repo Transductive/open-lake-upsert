@@ -80,7 +80,7 @@ class ConfigSuite extends munit.FunSuite {
     intercept[com.fasterxml.jackson.core.JsonProcessingException](Config.parse(yaml + "dedup: {}\n", env))
     intercept[com.fasterxml.jackson.core.JsonProcessingException](Config.parse(yaml + "merge: {}\n", env))
     intercept[IllegalArgumentException] {
-      Config.parse(yaml + "dedupe: {orderBy: [seq], sql: 'SELECT * FROM {{batch}}'}\n", env)
+      Config.parse(yaml + "dedupe: {orderBy: [seq], sql: 'SELECT seq FROM {{batch}}'}\n", env)
     }
   }
 
@@ -99,7 +99,7 @@ class ConfigSuite extends munit.FunSuite {
 
   test("a generated MERGE requires ordering even with custom dedupe SQL") {
     val job = Config(Source("lake.raw.events"), Stream("/tmp/job"), Merge(Seq("id")),
-      dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")))
+      dedupe = Dedupe(sql = Some("SELECT DISTINCT id, seq FROM {{batch}}")))
     val error = intercept[IllegalArgumentException](job.validate())
     assert(error.getMessage.contains("merge.orderBy"))
     intercept[IllegalArgumentException](BatchSql.generate(job, Seq("id", "seq"), "lake.raw.state"))
@@ -110,7 +110,7 @@ class ConfigSuite extends munit.FunSuite {
   test("an explicit ordering is required for soft deletes even with custom dedupe SQL") {
     val merge = Merge(Seq("id"), softDelete = Some(SoftDelete("deleted")))
     val job = Config(Source("lake.raw.events"), Stream("/tmp/job"), merge,
-      dedupe = Dedupe(sql = Some("SELECT * FROM {{batch}}")))
+      dedupe = Dedupe(sql = Some("SELECT id, seq, deleted FROM {{batch}}")))
     intercept[IllegalArgumentException](job.validate())
     job.copy(merge = merge.copy(orderBy = Seq("seq"))).validate()
   }

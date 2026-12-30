@@ -19,7 +19,8 @@ dedupe:
   sql: |
     SELECT customer_id, name, event_seq, is_deleted
     FROM (
-      SELECT *, row_number() OVER (PARTITION BY customer_id ORDER BY event_seq DESC) AS rank_in_batch
+      SELECT customer_id, name, event_seq, is_deleted,
+        row_number() OVER (PARTITION BY customer_id ORDER BY event_seq DESC) AS rank_in_batch
       FROM {{batch}}
     )
     WHERE rank_in_batch = 1
@@ -31,5 +32,7 @@ merge:
     ON t.customer_id = s.customer_id
     WHEN MATCHED AND s.event_seq > t.event_seq AND s.is_deleted
       THEN UPDATE SET is_deleted = true, event_seq = s.event_seq
-    WHEN MATCHED AND s.event_seq > t.event_seq THEN UPDATE SET *
-    WHEN NOT MATCHED THEN INSERT *
+    WHEN MATCHED AND s.event_seq > t.event_seq
+      THEN UPDATE SET name = s.name, event_seq = s.event_seq, is_deleted = s.is_deleted
+    WHEN NOT MATCHED THEN INSERT (customer_id, name, event_seq, is_deleted)
+      VALUES (s.customer_id, s.name, s.event_seq, s.is_deleted)
