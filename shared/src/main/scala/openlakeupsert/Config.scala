@@ -20,8 +20,7 @@ case class Stream(
 case class Sink(
     table: Option[String] = None,
     createSql: Option[String] = None,
-    evolveSchema: Boolean = false,
-    validateKeyUniqueness: Boolean = false
+    evolveSchema: Boolean = false
 )
 case class Dedupe(
     enabled: Boolean = true,
@@ -55,8 +54,6 @@ case class Config(
     require(merge != null, "merge is required")
     require(merge.primaryKeys.nonEmpty || merge.sql.isDefined, "Provide merge.primaryKeys or merge.sql")
     require(sink.table.forall(nonBlank), "sink.table must be non-empty")
-    require(!sink.validateKeyUniqueness || merge.primaryKeys.nonEmpty,
-      "sink.validateKeyUniqueness requires merge.primaryKeys")
 
     def columns(name: String, names: Seq[String]): Unit = {
       require(names.forall(nonBlank) && names.distinct == names, s"$name must contain distinct column names")

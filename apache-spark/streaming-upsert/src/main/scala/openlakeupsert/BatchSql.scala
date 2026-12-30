@@ -24,7 +24,7 @@ object BatchSql {
     val output = quote(outputView)
     val query = config.dedupe.sql match {
       case Some(sql) => customQuery(config, sql, input, active, prefix + "count")
-      case None => rankedQuery(config, input, active, prefix + "rank", prefix + "next_version")
+      case None => rankedQuery(config, input, active, prefix + "rank")
     }
     val merge = config.merge.sql match {
       case Some(sql) => sql.replace("{{sink}}", sink).replace("{{batch}}", output)
@@ -56,26 +56,16 @@ object BatchSql {
     s"CASE WHEN NOT COALESCE($deleted, FALSE) THEN STRUCT(events.*) END"
   }
 
-  private def rankedQuery(config: Config, input: String, active: String, rank: String, next: String): String = {
+  private def rankedQuery(config: Config, input: String, active: String, rank: String): String = {
     val keys = config.merge.primaryKeys.map(quote).mkString(", ")
-    val order = config.orderBy.map(quote)
-    val sort = order.map(name => s"$name DESC NULLS LAST").mkString(", ")
+    val sort = config.orderBy.map(name => s"${quote(name)} DESC NULLS LAST").mkString(", ")
     val window = s"PARTITION BY $keys ORDER BY $sort"
-    val version = order.mkString("STRUCT(", ", ", ")")
-    val softDelete = config.merge.softDelete
-    val payload = softDelete.map { marker =>
+    val payload = config.merge.softDelete.map { marker =>
       s""",
          |    FIRST_VALUE(${activeRow(marker)}) IGNORE NULLS
          |      OVER ($window
-         |            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS $active,
-         |    LEAD($version) OVER event_order AS $next""".stripMargin
+         |            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS $active""".stripMargin
     }.getOrElse("")
-    val exclude = if (softDelete.isDefined) s"$rank, $next" else rank
-    val winner = if (softDelete.isEmpty) s"$rank = 1" else
-      s"""CASE
-         |  WHEN $version = $next THEN raise_error('Duplicate soft-delete version. Add a tie-breaker')
-         |  ELSE $rank = 1
-         |END""".stripMargin
 
     s"""WITH ${checkedInput(config, input)},
        |ranked AS (
@@ -84,9 +74,9 @@ object BatchSql {
        |  FROM checked_input AS events
        |  WINDOW event_order AS ($window)
        |)
-       |SELECT * EXCEPT ($exclude)
+       |SELECT * EXCEPT ($rank)
        |FROM ranked
-       |WHERE $winner""".stripMargin
+       |WHERE $rank = 1""".stripMargin
   }
 
   private def customQuery(config: Config, sql: String, input: String, active: String, count: String): String = {

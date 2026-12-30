@@ -14,7 +14,6 @@ stream:
 sink:
   table: lake.curated.customers
   evolveSchema: true
-  validateKeyUniqueness: false
 merge:
   primaryKeys: [tenant_id, customer_id]
   orderBy: [event_seq]

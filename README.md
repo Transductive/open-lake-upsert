@@ -93,7 +93,7 @@ starts against the same sink resume normally.
 The marker must already exist in the source. Provide a monotonically increasing
 integer sequence or event timestamp per key as the first ordering column.
 Use additional columns to break ties. The built-in window rejects null version fields
-and duplicate ordering tuples for the same key in a batch. The merge ignores events
+and selects one row per key even on an exact tie. The generated MERGE ignores events
 older than or equal to the stored version. For example, with `orderBy: [event_seq]`,
 successive micro-batches for one customer produce these results.
 
@@ -179,16 +179,13 @@ Spark submit configuration. For S3 checkpoints, use a cluster with the S3A conne
 - Every generated MERGE requires ordering fields. Set `merge.orderBy` to a sequence,
   an event timestamp, or a list such as `[event_time, event_seq]`. The built-in
   window uses the same order. A later timestamp wins, then a higher sequence
-  breaks ties. Exact ties within a batch are best effort unless soft deletes
-  are enabled. The MERGE only updates a row for a strictly newer version.
+  breaks ties. When all ordering fields tie, `ROW_NUMBER() = 1` picks one row
+  without guaranteeing which one. The generated MERGE updates only when the
+  incoming version is strictly newer.
   With the built-in window, `dedupe.orderBy` is an alias. If both lists are
   set, they must be identical.
 - `sink.table` overrides the destination. `sink.createSql` overrides creation for a
   missing sink. It accepts `{{sink}}` and `{{source}}` as table references.
-- `sink.validateKeyUniqueness: true` checks the sink at each stream start, including
-  a schema restart. Startup stops if multiple rows share the same combination of
-  `merge.primaryKeys`. The check requires explicit keys and defaults to off because
-  it can scan the entire sink. It does not change existing rows.
 - `sink.evolveSchema: true` adds missing top-level columns as optional fields.
   The CLI restarts from the same checkpoint when new columns appear during streaming.
   Spark logs the interrupted batch before retrying with the updated schema.
@@ -201,6 +198,7 @@ Spark submit configuration. For S3 checkpoints, use a cluster with the S3A conne
   only applies to that batch.
 - Spark parses custom SQL before creating the sink or starting the stream.
   `merge.sql` must be one `MERGE INTO {{sink}}` using the deduplicated `{{batch}}`.
-  The statement owns ordering and deletion rules. Use `dedupe.orderBy` with configured
-  keys for the built-in window. When both steps use SQL, the queries can define
-  their own keys. Use trusted, replay-safe SQL.
+  Your `WHEN MATCHED` conditions decide whether older events can overwrite newer
+  rows. The pipeline adds no version filter to custom SQL. Use `dedupe.orderBy`
+  with configured keys for the built-in window. When both steps use SQL, the
+  queries can define their own keys. Use trusted, replay-safe SQL.

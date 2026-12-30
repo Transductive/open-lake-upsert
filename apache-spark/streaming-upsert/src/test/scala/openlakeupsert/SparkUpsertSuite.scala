@@ -101,29 +101,24 @@ class SparkUpsertSuite extends munit.FunSuite {
     SqlValidation.validate(spark, config.copy(merge = Merge(sql = Some(valid))))
   }
 
-  test("optional startup check rejects duplicate composite keys before binding the checkpoint") {
-    val events = "lake.raw.key_events"
+  test("custom MERGE can accept older events after built-in window deduplication") {
+    val events = "lake.raw.late_events"
     val target = events + "_streaming_upsert"
-    val progress = dir.resolve("key_check")
-    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
-      merge = Merge(Seq("tenant", "user id"), Seq("seq")), sink = Sink(validateKeyUniqueness = true))
-    for (table <- Seq(events, target)) {
-      spark.sql(s"CREATE TABLE $table (tenant INT, `user id` INT, seq BIGINT) USING iceberg")
-    }
-    spark.sql(s"INSERT INTO $target VALUES (1, 7, 1), (2, 7, 1), (1, 7, 2)")
-    spark.sql(s"INSERT INTO $events VALUES (1, 8, 1)")
-    val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
-    assert(error.getMessage.contains(s"Duplicate primary keys in $target"))
-    assert(!Files.exists(progress))
-    assertEquals(spark.table(target).count(), 3L)
-
-    drain(job.copy(sink = Sink()))
-    assertEquals(spark.table(target).count(), 4L)
-    spark.sql(s"DELETE FROM $target WHERE seq = 2")
-    spark.sql(s"INSERT INTO $events VALUES (2, 7, 3)")
+    val job = config.copy(
+      source = Source(events),
+      stream = Stream(dir.resolve("late_events").toString, "availableNow"),
+      dedupe = Dedupe(orderBy = Seq("seq")),
+      merge = Merge(primaryKeys = Seq("id"), sql = Some(
+        """MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id
+          |WHEN MATCHED AND s.seq < t.seq THEN UPDATE SET *
+          |WHEN NOT MATCHED THEN INSERT *""".stripMargin))
+    )
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 3)")
     drain(job)
-    assertEquals(spark.table(target).orderBy("tenant", "user id").collect().toList,
-      List(Row(1, 7, 1L), Row(1, 8, 1L), Row(2, 7, 3L)))
+    spark.sql(s"INSERT INTO $events VALUES (1, 1), (1, 2)")
+    drain(job)
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 2L)))
   }
 
   test("a generated MERGE with custom dedupe compares the full ordering across batches") {
@@ -206,7 +201,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       writer.upsert(batch, batchId)
     }
 
-    intercept[Exception](write(0L, "(1, 'Alice', 1, 'I'), (1, 'conflict', 1, 'U')"))
+    intercept[Exception](write(0L, "(CAST(NULL AS INT), 'Alice', 1, 'I')"))
     write(0L, "(1, 'Alice', 1, 'I')")
     assertEquals(spark.table(target).collect().toList, List(Row(1, "Alice", 1, "I")))
     write(1L, "(1, 'Alicia', 2, 'U'), (1, NULL, 3, 'D')")
@@ -214,7 +209,19 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
   }
 
-  test("reject null or ambiguous soft-delete versions and duplicate custom results before writing") {
+  test("the built-in window keeps one row per key on exact ties including soft deletes") {
+    val target = "lake.raw.tied_events"
+    val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
+    spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
+    val rows = spark.sql("""SELECT * FROM VALUES (1, 1, false), (1, 1, true),
+                           | (2, 1, true), (2, 2, false), (2, 2, false) AS events(id, seq, deleted)""".stripMargin)
+    val writer = new SparkUpsert.BatchWriter(job, rows.columns.toSeq, target)
+    writer.upsert(rows, batchId = 0L)
+    assertEquals(spark.table(target).select("id", "seq").orderBy("id").collect().toList,
+      List(Row(1, 1), Row(2, 2)))
+  }
+
+  test("reject null soft-delete versions and duplicate custom results before writing") {
     val target = "lake.raw.invalid_rows"
     spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
@@ -229,7 +236,6 @@ class SparkUpsertSuite extends munit.FunSuite {
       assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
     }
     rejected(job, "(1, CAST(NULL AS INT), true)", "Null soft-delete sequence")
-    rejected(job, "(1, 1, false), (1, 1, true)", "Duplicate soft-delete version")
     val custom = job.copy(dedupe = Dedupe(sql = Some("SELECT * FROM {{batch}}")))
     rejected(custom, "(1, 1, false), (1, 2, true)", "multiple rows per key")
   }
