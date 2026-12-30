@@ -1,15 +1,12 @@
 package openlakeupsert
 
-import org.apache.iceberg.{BaseTable, PartitionSpec, Schema, SortOrder, StaticTableOperations, Table, TableMetadata, TableProperties, Transaction}
-import org.apache.iceberg.catalog.Catalog
-import org.apache.iceberg.exceptions.AlreadyExistsException
+import org.apache.iceberg.{BaseTable, Schema, SortOrder, StaticTableOperations, Table, TableMetadata, TableProperties, Transaction}
 import org.apache.iceberg.inmemory.InMemoryFileIO
 import org.apache.iceberg.spark.{ExtendedParser, Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.plans.logical.CreateTable
 import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructType, TimestampNTZType, TimestampType}
 import org.slf4j.LoggerFactory
 
 import scala.jdk.CollectionConverters._
@@ -75,24 +72,19 @@ private[openlakeupsert] object IcebergTables {
     }
 
     if (!spark.catalog.tableExists(sink.sql)) {
-      config.sink.createSql match {
+      val options = config.sink
+      val sql = options.createSql match {
         case Some(ddl) =>
-          createWithSpark(spark, config.sink, ddl, source, sink, checkpoint, validateTarget)
-          // Check the catalog's actual schema, including when another writer won the create.
-        case None =>
-          try {
-            val create = copySchema(spark, config.sink, schema, sink).createTransaction()
-            validateTarget(create)
-            checkpoint.beforeCreate(sink.sql)
-            create.commitTransaction()
-            checkpoint.bind(sink.sql, Spark3Util.loadIcebergTable(spark, sink.sql).uuid())
-            return
-          } catch {
-            case _: AlreadyExistsException => ()
+          if (options.formatVersion.nonEmpty || options.mergeMode.nonEmpty || options.partitionBy.nonEmpty) {
+            log.warn("sink.createSql controls PARTITIONED BY, format-version and write.merge.mode")
           }
+          SqlValidation.renderCreate(spark, ddl, source, sink)
+        case None => autoCreateSql(sink, fields, options)
       }
+      createWithSpark(spark, options, sql, sink, checkpoint, validateTarget)
     }
 
+    // Check the catalog's actual schema, including when another writer won the create.
     val target = Spark3Util.loadIcebergTable(spark, sink.sql)
     target.refresh()
     val change = target.newTransaction()
@@ -104,19 +96,43 @@ private[openlakeupsert] object IcebergTables {
     }
   }
 
-  private def createWithSpark(spark: SparkSession, options: Sink, ddl: String, source: TableRef,
-                              sink: TableRef, checkpoint: Checkpoint, validate: Transaction => Unit): Unit = {
-    if (options.formatVersion.nonEmpty || options.mergeMode.nonEmpty || options.partitionBy.nonEmpty) {
-      log.warn("sink.createSql controls PARTITIONED BY, format-version and write.merge.mode")
+  private def autoCreateSql(sink: TableRef, fields: StructType, options: Sink): String = {
+    val partitions = Option.when(options.partitionBy.nonEmpty) {
+      s"PARTITIONED BY (${options.partitionBy.mkString(", ")})"
     }
-    val (sql, create) = SqlValidation.analyzeCreate(spark, ddl, source, sink)
+    val properties = Seq(
+      options.icebergFormatVersion.map(version => s"'${TableProperties.FORMAT_VERSION}' = '$version'"),
+      options.icebergMergeMode.map(mode => s"'${TableProperties.MERGE_MODE}' = '$mode'")
+    ).flatten
+    val settings = Option.when(properties.nonEmpty)(s"TBLPROPERTIES (${properties.mkString(", ")})")
+    val create = s"CREATE TABLE ${sink.sql} (${fields.toDDL}) USING iceberg"
+    (Seq(create) ++ partitions ++ settings).mkString("\n")
+  }
+
+  private def createWithSpark(spark: SparkSession, options: Sink, sql: String, sink: TableRef,
+                              checkpoint: Checkpoint, validate: Transaction => Unit): Unit = {
+    val setting = if (options.createSql.isDefined) "sink.createSql"
+      else if (options.partitionBy.nonEmpty) "sink.partitionBy"
+      else "automatic sink schema"
+    val (create, schema, spec) = SqlValidation.checking(setting) {
+      val command = SqlValidation.analyzeCreate(spark, sql, sink)
+      val fields = SparkSchemaUtil.convert(command.tableSchema)
+      (command, fields, Spark3Util.toPartitionSpec(fields, command.partitioning.toArray))
+    }
     // Give the MERGE analyzer Iceberg's row-level capabilities without touching the catalog.
-    val schema = SparkSchemaUtil.convert(create.tableSchema)
-    val spec = Spark3Util.toPartitionSpec(schema, create.partitioning.toArray)
     val metadata = TableMetadata.newTableMetadata(schema, spec, "memory://preview", java.util.Collections.emptyMap())
     val preview = new BaseTable(new StaticTableOperations(metadata, new InMemoryFileIO()), sink.sql)
     validate(preview.newTransaction())
-    val sorted = sortOrder(spark, options, schema).isDefined
+    val sorted = options.sortOrder.nonEmpty
+    if (sorted) {
+      SqlValidation.checking("sink.sortOrder") {
+        val sort = SortOrder.builderFor(schema)
+        ExtendedParser.parseSortOrder(spark, options.sortOrder.mkString(", ")).asScala.foreach { field =>
+          sort.sortBy(field.term(), field.direction(), field.nullOrder())
+        }
+        sort.build()
+      }
+    }
     checkpoint.beforeCreate(sink.sql)
 
     try {
@@ -139,38 +155,5 @@ private[openlakeupsert] object IcebergTables {
           s"Created ${sink.sql} but could not set its write order. Before restarting, run $alter", e)
       }
     }
-  }
-
-  private def sortOrder(spark: SparkSession, options: Sink, schema: Schema): Option[SortOrder] =
-    Option.when(options.sortOrder.nonEmpty) {
-      SqlValidation.checking("sink.sortOrder") {
-        val sort = SortOrder.builderFor(schema)
-        ExtendedParser.parseSortOrder(spark, options.sortOrder.mkString(", ")).asScala.foreach { field =>
-          sort.sortBy(field.term(), field.direction(), field.nullOrder())
-        }
-        sort.build()
-      }
-    }
-
-  private def copySchema(spark: SparkSession, options: Sink, schema: Schema,
-                         sink: TableRef): Catalog.TableBuilder = {
-    val catalog = Spark3Util.loadIcebergCatalog(spark, sink.catalog)
-    val identifier = Spark3Util.identifierToTableIdentifier(sink.id)
-    val properties = Seq(
-      options.icebergFormatVersion.map(TableProperties.FORMAT_VERSION -> _),
-      options.icebergMergeMode.map(TableProperties.MERGE_MODE -> _)
-    ).flatten.toMap
-    val partitions = if (options.partitionBy.isEmpty) PartitionSpec.unpartitioned()
-    else SqlValidation.checking("sink.partitionBy") {
-      val clause = options.partitionBy.mkString(", ")
-      val plan = spark.sessionState.sqlParser.parsePlan(
-        s"CREATE TABLE layout USING iceberg PARTITIONED BY ($clause)")
-      plan match {
-        case create: CreateTable => Spark3Util.toPartitionSpec(schema, create.partitioning.toArray)
-        case _ => throw new IllegalArgumentException("Expected Iceberg partition expressions")
-      }
-    }
-    val table = catalog.buildTable(identifier, schema).withPartitionSpec(partitions).withProperties(properties.asJava)
-    sortOrder(spark, options, schema).fold(table)(table.withSortOrder)
   }
 }

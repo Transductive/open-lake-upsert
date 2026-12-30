@@ -31,10 +31,18 @@ merge:
     column: is_deleted
 ```
 
-The job reads the source schema from Iceberg, validates the configured column names and
-creates `lake.raw.customers_streaming_upsert` in the same namespace if missing.
-By default the new table starts empty, unpartitioned and unsorted. It copies the
-source schema only. The stream populates it from append snapshots.
+Spark creates a missing sink at startup, even when the source is empty. Choose
+how Spark gets the table definition by setting or omitting `sink.createSql`.
+
+| Configuration | What Spark does |
+| --- | --- |
+| Omit `sink.createSql` (default) | Generate and execute `CREATE TABLE` from the source schema and optional sink settings. |
+| Supply `sink.createSql` | Execute your [Iceberg DDL](#supply-a-full-iceberg-create-table). |
+
+With no `sink` block, the example creates `lake.raw.customers_streaming_upsert`
+empty, unpartitioned and unsorted. Both paths check the proposed schema against
+de-dupe and `MERGE` before creating the table. All rows, including the first
+batch, go through the same upsert logic. Existing sinks skip creation.
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
@@ -102,7 +110,8 @@ This checks SQL and schema compatibility. Row values, uniqueness after custom
 de-duplication and the behavior of custom conditions still depend on the data.
 See the [complete custom SQL example](apache-spark/streaming-upsert/examples/custom.yaml).
 
-With `createSql`, setting `sink.sortOrder` adds a separate Spark command after creation.
+For either creation path, setting `sink.sortOrder` adds a separate Spark command
+after creation.
 
 ```sql
 ALTER TABLE lake.curated.customers
@@ -113,8 +122,7 @@ When both `IF NOT EXISTS` and `sortOrder` are present, the job runs Spark's pars
 `CREATE TABLE` command with collision reporting enabled. If another writer created
 the table first, the job skips `ALTER` and checks that table instead.
 The two commands commit separately. If `ALTER` fails, the empty sink remains and
-startup stops. Apply the reported `ALTER` before restarting. With schema-copy
-creation (no `createSql`), Iceberg sets the write order in the creation transaction.
+startup stops. Apply the reported `ALTER` before restarting.
 
 ### Inspect the SQL for a batch
 

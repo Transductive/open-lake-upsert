@@ -16,7 +16,7 @@ private[openlakeupsert] object SqlValidation {
       case NonFatal(e) => throw new IllegalArgumentException(s"Invalid $setting. ${e.getMessage}", e)
     }
 
-  def analyzeCreate(spark: SparkSession, ddl: String, source: TableRef, sink: TableRef): (String, CreateTable) =
+  def renderCreate(spark: SparkSession, ddl: String, source: TableRef, sink: TableRef): String =
     checking("sink.createSql") {
       val parser = spark.sessionState.sqlParser
       val marker = "sink_" + UUID.randomUUID().toString.replace("-", "")
@@ -31,12 +31,17 @@ private[openlakeupsert] object SqlValidation {
           require(create.columns.nonEmpty && create.tableSpec.provider.exists(_.equalsIgnoreCase("iceberg")), message)
         case _ => throw new IllegalArgumentException(message)
       }
-      val sql = template.replace("{{sink}}", sink.sql)
-      spark.sessionState.executePlan(parser.parsePlan(sql)).analyzed match {
-        case create: CreateTable if create.tableName == sink.id => (sql, create)
-        case _ => throw new IllegalArgumentException(message)
-      }
+      template.replace("{{sink}}", sink.sql)
     }
+
+  def analyzeCreate(spark: SparkSession, sql: String, sink: TableRef): CreateTable = {
+    val plan = spark.sessionState.sqlParser.parsePlan(sql)
+    spark.sessionState.executePlan(plan).analyzed match {
+      case create: CreateTable if create.tableName == sink.id &&
+          create.tableSpec.provider.exists(_.equalsIgnoreCase("iceberg")) => create
+      case _ => throw new IllegalArgumentException(s"Expected CREATE TABLE ${sink.sql} (...) USING iceberg")
+    }
+  }
 
   // Resolve the exact MERGE against the proposed or existing table. Stop at analysis.
   def analyzeMerge(spark: SparkSession, sql: String, sink: TableRef, target: Table): Unit = {

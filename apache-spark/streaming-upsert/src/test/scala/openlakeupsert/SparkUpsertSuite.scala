@@ -73,6 +73,22 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.catalog.refreshTable(job.sink.table.getOrElse(job.source.table + "_streaming_upsert"))
   }
 
+  private def assertSparkCreate(name: String)(run: => Unit): Unit = {
+    val executed = new CountDownLatch(1)
+    val listener = new QueryExecutionListener {
+      override def onFailure(func: String, qe: QueryExecution, error: Exception): Unit = ()
+      override def onSuccess(func: String, qe: QueryExecution, duration: Long): Unit = qe.analyzed match {
+        case create: CreateTable if create.tableName.name() == name => executed.countDown()
+        case _ => ()
+      }
+    }
+    spark.listenerManager.register(listener)
+    try {
+      run
+      assert(executed.await(5, TimeUnit.SECONDS), s"Spark did not execute CREATE TABLE for $name")
+    } finally spark.listenerManager.unregister(listener)
+  }
+
   test("validate reflected columns before creating a sink") {
     val invalid = config.copy(merge = config.merge.copy(primaryKeys = Seq("tenant", "bad_key")),
       sink = Sink(table = Some("lake.raw.invalid")))
@@ -156,6 +172,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       dedupe = Dedupe(sql = Some("SELECT * EXCEPT (name) FROM {{batch}}"))), "name")
     invalid(job.copy(sink = job.sink.copy(sortOrder = Seq("no_such_column DESC"))), "sink.sortOrder")
     invalid(job.copy(sink = Sink(Some(target), partitionBy = Seq("days(missing)"))), "sink.partitionBy")
+    invalid(job.copy(sink = Sink(Some(target))), "latest")
   }
 
   test("a rejected MERGE leaves pending additions and an existing sink untouched") {
@@ -170,6 +187,29 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.catalog.refreshTable(target)
     assertEquals(spark.table(target).columns.toList, List("id", "tenant"))
     assert(!Files.exists(progress))
+  }
+
+  test("Spark creates an empty sink from the source schema before any batches, even with no sink block") {
+    val events = "lake.raw.new_events"
+    val target = events + "_streaming_upsert"
+    spark.sql(s"""CREATE TABLE $events (
+                 |  `customer id` BIGINT NOT NULL, seq BIGINT,
+                 |  payload STRUCT<name: STRING, balance: DECIMAL(12,2)> COMMENT 'profile {{source}}'
+                 |) USING iceberg PARTITIONED BY (bucket(4, `customer id`))""".stripMargin)
+    val job = config.copy(source = Source(events), stream = Stream(dir.resolve("new_events").toString, "availableNow"),
+      merge = Merge(Seq("customer id"), Seq("seq")))
+    assertSparkCreate("new_events_streaming_upsert")(drain(job))
+    val table = Spark3Util.loadIcebergTable(spark, target)
+    // Spark can run an empty first micro-batch and commit a zero-row MERGE snapshot.
+    assert(spark.table(target).isEmpty)
+    assert(spark.table(s"$target.files").isEmpty)
+    assert(table.spec().isUnpartitioned && table.sortOrder().isUnsorted)
+    assert(table.schema().findField("customer id").isRequired)
+    assertEquals(table.schema().findField("payload").doc(), "profile {{source}}")
+    assertEquals(spark.table(target).schema, spark.table(events).schema)
+    spark.sql(s"INSERT INTO $events VALUES (7, 1, named_struct('name', 'Alice', 'balance', 12.50))")
+    drain(job)
+    assertEquals(spark.table(target).selectExpr("payload.name").collect().toList, List(Row("Alice")))
   }
 
   test("schema-copy layout is creation-only and independent of source partitioning") {
@@ -278,19 +318,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       merge = Merge(Seq("id"), Seq("seq")))
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
     spark.sql(s"INSERT INTO $events VALUES (1, 1), (2, 1)")
-    val executed = new CountDownLatch(1)
-    val listener = new QueryExecutionListener {
-      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
-      override def onSuccess(name: String, qe: QueryExecution, duration: Long): Unit = qe.analyzed match {
-        case create: CreateTable if create.tableName.name() == "custom_v3" => executed.countDown()
-        case _ => ()
-      }
-    }
-    spark.listenerManager.register(listener)
-    try {
-      drain(job)
-      assert(executed.await(5, TimeUnit.SECONDS), "Spark did not execute the client's CREATE TABLE")
-    } finally spark.listenerManager.unregister(listener)
+    assertSparkCreate("custom_v3")(drain(job))
     spark.sql(s"INSERT INTO $events VALUES (1, 2)")
     drain(job.copy(sink = job.sink.copy(createSql = Some("unused {{sink}}"), sortOrder = Seq("id ASC"))))
     val table = Spark3Util.loadIcebergTable(spark, target)
