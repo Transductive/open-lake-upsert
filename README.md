@@ -2,7 +2,11 @@
 
 Apply appended Iceberg events to a current-state Iceberg table with Spark Structured Streaming.
 Each micro-batch can select a winner per key before executing one `MERGE INTO`.
-The Spark backend uses Scala 2.13, Spark 4.1.4 and Iceberg 1.12.0. DuckDB is a scaffold.
+The Spark backend uses Scala 2.13, Spark 4.1.4 and Iceberg 1.12.0.
+
+- [apache-spark/streaming-upsert](apache-spark/streaming-upsert/) contains the Spark job, examples and tests.
+- [duckdb/streaming-upsert](duckdb/streaming-upsert/) holds the experimental DuckDB scaffold.
+- [shared](shared/) contains the YAML configuration model and parser.
 
 ## Example
 
@@ -22,7 +26,8 @@ merge:
 The job reads the source schema from Iceberg, validates the configured column names and
 creates `lake.raw.customers_streaming_upsert` in the same namespace if missing.
 The new table starts empty and unpartitioned. The stream populates it from append snapshots.
-Use [REST](examples/rest.yaml) or [AWS Glue](examples/glue.yaml) for a complete catalog configuration.
+Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
+[AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
 ### Soft deletes
 
@@ -53,8 +58,11 @@ to `false` to fail on that snapshot type. See [Iceberg streaming reads](https://
 
 Use JDK 17 or 21, sbt and a Spark 4.1.4 distribution built for Scala 2.13.
 The tests start local Spark with temporary Iceberg tables.
+Run `sbt test package` from the repository root or the Spark module. The following
+commands use the module directory so the JAR and example paths resolve together.
 
 ```sh
+cd apache-spark/streaming-upsert
 sbt test package
 ```
 
@@ -103,7 +111,7 @@ Spark submit configuration. For S3 checkpoints, use a cluster with the S3A conne
   The CLI restarts from the same checkpoint when new columns appear during streaming.
   Spark logs the interrupted batch before retrying with the updated schema.
   Other schema changes require review. Automatic evolution defaults to off.
-- [Custom SQL](examples/custom.yaml) can replace either step. `dedupe.sql` reads
+- [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml) can replace either step. `dedupe.sql` reads
   `{{batch}}` as the raw batch and returns the rows to merge. The generated merge
   expects the original column names. In `merge.sql`, `{{batch}}` is the result of
   deduplication and `{{sink}}` is the destination. Custom merges define their own
