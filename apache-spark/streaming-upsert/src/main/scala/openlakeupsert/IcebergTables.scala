@@ -47,17 +47,20 @@ private[openlakeupsert] object IcebergTables {
     val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration)
     if (!spark.catalog.tableExists(sink.sql)) {
       checkpoint.beforeCreate(sink.sql)
+      // Pass both settings in the create request to preserve a concurrent creator's choices.
+      val properties = Seq(
+        config.sink.icebergFormatVersion.map(TableProperties.FORMAT_VERSION -> _),
+        config.sink.icebergMergeMode.map(TableProperties.MERGE_MODE -> _)
+      ).flatten.toMap
       config.sink.createSql match {
         case Some(ddl) =>
-          if (config.sink.mergeMode.isDefined) {
-            log.warn("sink.createSql overrides sink.mergeMode. Set write.merge.mode in the DDL's TBLPROPERTIES.")
+          if (properties.nonEmpty) {
+            log.warn(s"sink.createSql takes precedence. Set ${properties.keys.mkString(", ")} in the DDL's TBLPROPERTIES.")
           }
           spark.sql(ddl.replace("{{sink}}", sink.sql).replace("{{source}}", source.sql))
         case None =>
           val catalog = Spark3Util.loadIcebergCatalog(spark, sink.catalog)
           val identifier = Spark3Util.identifierToTableIdentifier(sink.id)
-          // Set the mode in the create request so a concurrent creator's settings always win.
-          val properties = config.sink.icebergMergeMode.map(TableProperties.MERGE_MODE -> _).toMap
           try catalog.createTable(identifier, schema, PartitionSpec.unpartitioned(), properties.asJava)
           catch {
             // Another writer may have created the table after the existence check.

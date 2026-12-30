@@ -37,24 +37,29 @@ The new table starts empty and unpartitioned. The stream populates it from appen
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
-### Choose the merge mode for a new sink
+### Choose the Iceberg format version and merge mode for a new sink
 
 ```yaml
 sink:
   table: lake.curated.customers
+  formatVersion: 3
   mergeMode: merge-on-read
   evolveSchema: true
 ```
 
-Set `sink.mergeMode` to `copy-on-write` (CoW) or `merge-on-read` (MoR).
-The short names also work, case-insensitively. The job sets only
-[`write.merge.mode`](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
-in the Iceberg create request. Omit it to use catalog defaults. Iceberg defaults
-to copy-on-write. The setting leaves the table format version unchanged.
+Both settings are optional and independent. The job sends them only when it
+creates a missing sink. Omit either setting to use the catalog's default.
 
-Existing tables keep their properties, including across restarts and schema
-evolution. If you supply `sink.createSql`, the DDL takes precedence. Specify the
-mode there with `TBLPROPERTIES ('write.merge.mode' = 'merge-on-read')`.
+| YAML setting | Accepted values | Iceberg setting | Iceberg 1.12.0 default |
+| --- | --- | --- | --- |
+| `sink.formatVersion` | `2` or `3` (also `v2`, `v3`) | `format-version` | [2](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/TableMetadata.java#L54-L72) |
+| `sink.mergeMode` | `copy-on-write` or `merge-on-read` (also `CoW`, `MoR`) | `write.merge.mode` | [copy-on-write](https://iceberg.apache.org/docs/latest/configuration/#write-properties) |
+
+The job copies the source schema. The sink's format version is independent of
+the source's version. Existing sinks keep their format and merge mode across
+restarts and schema evolution. If you supply `sink.createSql`, the DDL takes
+precedence. Specify the settings there with
+`TBLPROPERTIES ('format-version' = '3', 'write.merge.mode' = 'merge-on-read')`.
 
 For a Glue or REST sink queried from Snowflake, use Parquet data files.
 CoW rewrites affected data files. MoR uses position deletes on Iceberg v2

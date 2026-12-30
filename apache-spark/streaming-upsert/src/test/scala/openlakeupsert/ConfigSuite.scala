@@ -12,7 +12,9 @@ class ConfigSuite extends munit.FunSuite {
     val glue = read("glue")
     assertEquals(glue.merge.primaryKeys, Seq("tenant_id", "customer_id"))
     assertEquals(glue.sink.icebergMergeMode, Some("copy-on-write"))
+    assertEquals(glue.sink.icebergFormatVersion, Some("2"))
     assertEquals(rest.sink.icebergMergeMode, None)
+    assertEquals(rest.sink.icebergFormatVersion, None)
     assert(read("custom").merge.sql.isDefined)
   }
 
@@ -46,6 +48,18 @@ class ConfigSuite extends munit.FunSuite {
     Seq("MoR", "merge-on-read").foreach(mode => assertEquals(read(mode).icebergMergeMode, Some("merge-on-read")))
     val error = intercept[IllegalArgumentException](read("append"))
     assert(error.getMessage.contains("sink.mergeMode"))
+  }
+
+  test("sink format version accepts v2 and v3 from YAML or the environment") {
+    val env = Map("ROOT" -> "/tmp", "VERSION" -> "3")
+    def read(value: String): Option[String] =
+      Config.parse(yaml + s"sink: {formatVersion: $value}\n", env).sink.icebergFormatVersion
+    Seq("2", "v2").foreach(value => assertEquals(read(value), Some("2")))
+    Seq("3", "V3", "'${VERSION}'").foreach(value => assertEquals(read(value), Some("3")))
+    Seq("1", "4", "2.5", "invalid").foreach { value =>
+      val error = intercept[IllegalArgumentException](read(value))
+      assert(error.getMessage.contains("sink.formatVersion"))
+    }
   }
 
   test("typos, duplicate YAML keys and ambiguous settings fail fast") {
