@@ -1,10 +1,13 @@
 package openlakeupsert
 
 import java.nio.file.Files
-import java.util.concurrent.{FutureTask, TimeUnit}
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import org.apache.iceberg.TableUtil
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.spark.sql.catalyst.plans.logical.CreateTable
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.util.QueryExecutionListener
 import scala.concurrent.duration._
 
 class SparkUpsertSuite extends munit.FunSuite {
@@ -240,7 +243,29 @@ class SparkUpsertSuite extends munit.FunSuite {
     }
   }
 
-  test("custom sink DDL controls its own format version and merge mode") {
+  test("a competing CREATE wins without receiving our WRITE ORDERED BY") {
+    val target = "lake.raw.race_winner"
+    val job = config.copy(stream = Stream(dir.resolve("race").toString, "availableNow"),
+      sink = Sink(Some(target), Some("CREATE TABLE IF NOT EXISTS {{sink}} (id INT, seq BIGINT) USING iceberg"),
+        sortOrder = Seq("seq DESC")), merge = Merge(Seq("id"), sql = Some(
+        "MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq")),
+      dedupe = Dedupe(orderBy = Seq("seq")))
+    val schema = Spark3Util.loadIcebergTable(spark, source).schema()
+    var checks = 0
+    IcebergTables.prepare(spark, job, IcebergTables.resolve(spark, source), schema,
+      IcebergTables.resolve(spark, target), _ => {
+        checks += 1
+        if (checks == 1) {
+          spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg")
+          spark.sql(s"ALTER TABLE $target WRITE ORDERED BY id ASC")
+        }
+      })
+    assertEquals(checks, 2)
+    val table = Spark3Util.loadIcebergTable(spark, target)
+    assertEquals(table.sortOrder().fields().get(0).sourceId(), table.schema().findField("id").fieldId())
+  }
+
+  test("Spark executes the custom CREATE and applies the requested sort order once") {
     val events = "lake.raw.events_v3"
     val target = "lake.raw.custom_v3"
     val ddl = """CREATE TABLE IF NOT EXISTS {{sink}} (id INT, seq BIGINT) USING iceberg
@@ -253,7 +278,19 @@ class SparkUpsertSuite extends munit.FunSuite {
       merge = Merge(Seq("id"), Seq("seq")))
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
     spark.sql(s"INSERT INTO $events VALUES (1, 1), (2, 1)")
-    drain(job)
+    val executed = new CountDownLatch(1)
+    val listener = new QueryExecutionListener {
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+      override def onSuccess(name: String, qe: QueryExecution, duration: Long): Unit = qe.analyzed match {
+        case create: CreateTable if create.tableName.name() == "custom_v3" => executed.countDown()
+        case _ => ()
+      }
+    }
+    spark.listenerManager.register(listener)
+    try {
+      drain(job)
+      assert(executed.await(5, TimeUnit.SECONDS), "Spark did not execute the client's CREATE TABLE")
+    } finally spark.listenerManager.unregister(listener)
     spark.sql(s"INSERT INTO $events VALUES (1, 2)")
     drain(job.copy(sink = job.sink.copy(createSql = Some("unused {{sink}}"), sortOrder = Seq("id ASC"))))
     val table = Spark3Util.loadIcebergTable(spark, target)

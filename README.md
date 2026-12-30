@@ -87,21 +87,34 @@ sink:
   sortOrder: ["customer_id ASC", "event_time DESC NULLS LAST"]
 ```
 
-For a missing sink, supply one `CREATE TABLE` with an explicit schema, the
-`{{sink}}` target and `USING iceberg`. The DDL controls the columns, partitioning,
-location and table properties. It overrides `sink.partitionBy`, `sink.formatVersion`
-and `sink.mergeMode`. Use `sink.sortOrder` alongside the DDL to set the write order
-in the same Iceberg creation transaction. The job rejects scripts, replacement
+For a missing sink, Spark executes the client's `CREATE TABLE` with an explicit
+schema, the `{{sink}}` target and `USING iceberg`. The DDL controls the columns,
+partitioning, location and table properties. It overrides `sink.partitionBy`,
+`sink.formatVersion` and `sink.mergeMode`. The job rejects scripts, replacement
 commands and `CREATE TABLE AS SELECT`. Existing sinks skip the DDL entirely.
 
 At startup Spark checks the configured keys and types, resolves the de-dupe SQL
 on an empty batch with the source schema, then analyzes the actual `MERGE` against
-that result and the proposed sink. A missing field or incompatible assignment
-fails before the table is published or the checkpoint changes. Existing sinks
-use the same checks against their current schema and any opt-in additions.
+that result and an in-memory preview of the proposed schema. A missing field or
+incompatible assignment fails before Spark executes the DDL or the checkpoint
+changes. The job also checks the actual sink and any opt-in additions before streaming.
 This checks SQL and schema compatibility. Row values, uniqueness after custom
 de-duplication and the behavior of custom conditions still depend on the data.
 See the [complete custom SQL example](apache-spark/streaming-upsert/examples/custom.yaml).
+
+With `createSql`, setting `sink.sortOrder` adds a separate Spark command after creation.
+
+```sql
+ALTER TABLE lake.curated.customers
+WRITE ORDERED BY customer_id ASC, event_time DESC NULLS LAST
+```
+
+When both `IF NOT EXISTS` and `sortOrder` are present, the job runs Spark's parsed
+`CREATE TABLE` command with collision reporting enabled. If another writer created
+the table first, the job skips `ALTER` and checks that table instead.
+The two commands commit separately. If `ALTER` fails, the empty sink remains and
+startup stops. Apply the reported `ALTER` before restarting. With schema-copy
+creation (no `createSql`), Iceberg sets the write order in the creation transaction.
 
 ### Inspect the SQL for a batch
 
