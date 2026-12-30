@@ -1,11 +1,11 @@
 package openlakeupsert
 
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, FutureTask, TimeUnit}
 import org.apache.iceberg.TableUtil
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.iceberg.types.Types
-import org.apache.logging.log4j.LogManager
+import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.{LogEvent, Logger}
 import org.apache.logging.log4j.core.appender.AbstractAppender
 import org.apache.logging.log4j.core.config.Property
@@ -93,12 +93,28 @@ class SparkUpsertSuite extends munit.FunSuite {
     }
   }
 
-  private def drain(job: Config): Unit = {
-    val query = SparkUpsert.start(spark, job)
-    try assert(query.awaitTermination(90000L))
-    finally if (query.isActive) query.stop()
-    // The assertion session caches its own Iceberg metadata, separate from the stream.
-    spark.catalog.refreshTable(job.sink.table.getOrElse(job.source.table + "_streaming_upsert"))
+  private def drain(job: Config): Unit = SparkUpsert.run(spark, job)
+
+  private def currentSink(target: String): IcebergTables.TableState =
+    IcebergTables.refresh(spark, IcebergTables.resolve(spark, target))
+
+  private def captureLogs(name: String, level: Level)(run: ConcurrentLinkedQueue[String] => Unit): Unit = {
+    val logger = LogManager.getLogger(name).asInstanceOf[Logger]
+    val original = logger.getLevel
+    val messages = new ConcurrentLinkedQueue[String]()
+    val appender = new AbstractAppender("upsert-test", null, null, true, Property.EMPTY_ARRAY) {
+      override def append(event: LogEvent): Unit = {
+        messages.add(event.getMessage.getFormattedMessage)
+      }
+    }
+    appender.start()
+    logger.addAppender(appender)
+    logger.setLevel(level)
+    try run(messages) finally {
+      logger.setLevel(original)
+      logger.removeAppender(appender)
+      appender.stop()
+    }
   }
 
   private def assertSparkCreate(name: String)(run: => Unit): Unit = {
@@ -375,16 +391,7 @@ class SparkUpsertSuite extends munit.FunSuite {
       .addColumn("external_id", Types.UUIDType.get())
       .addColumn("codes", Types.ListType.ofRequired(10, Types.StringType.get()))
       .commit()
-    val logger = LogManager.getLogger(SinkSchema.getClass).asInstanceOf[Logger]
-    val messages = new java.util.concurrent.ConcurrentLinkedQueue[String]()
-    val appender = new AbstractAppender("conversion-test", null, null, true, Property.EMPTY_ARRAY) {
-      override def append(event: LogEvent): Unit = {
-        messages.add(event.getMessage.getFormattedMessage)
-      }
-    }
-    appender.start()
-    logger.addAppender(appender)
-    try {
+    captureLogs(SinkSchema.getClass.getName, Level.WARN) { messages =>
       drain(job)
       assert(messages.toString.contains("external_id changes from uuid to string"), messages.toString)
       assert(messages.toString.contains("codes.element changes from required to optional"), messages.toString)
@@ -400,9 +407,6 @@ class SparkUpsertSuite extends munit.FunSuite {
       messages.clear()
       drain(job)
       assert(messages.isEmpty, messages.toString)
-    } finally {
-      logger.removeAppender(appender)
-      appender.stop()
     }
   }
 
@@ -554,7 +558,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
     def write(batchId: Long, values: String): Unit = {
       val batch = spark.sql(s"SELECT id, name, event_time, seq FROM VALUES $values AS events(id, name, event_time, seq)")
-      writer.upsert(batch, batchId)
+      writer.upsert(batch, batchId)(currentSink(target))
     }
     val initial = "(1, 'Alice', TIMESTAMP '2026-01-02', 2)"
     write(0L, s"$initial, $initial")
@@ -761,6 +765,49 @@ class SparkUpsertSuite extends munit.FunSuite {
       List(Row(1, "Alicia", 3L, "D"), Row(2, "Alicia", 3L, "D"), Row(3, "Alicia", 3L, "DELETE")))
   }
 
+  test("bounded runs expose fresh rows in the calling session after initial load and restart") {
+    val events = "lake.raw.caller_events"
+    val target = "lake.raw.caller_state"
+    val job = config.copy(source = Source(events), sink = Sink(Some(target)),
+      stream = Stream(dir.resolve("caller").toString, "availableNow"), merge = Merge(Seq("id"), Seq("seq")))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT, name STRING) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1, 'Bob')")
+    SparkUpsert.run(spark, job)
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 1L, "Bob")))
+    spark.sql(s"INSERT INTO $events VALUES (1, 2, 'Robert')")
+    SparkUpsert.run(spark, job)
+    assertEquals(spark.table(target).collect().toList, List(Row(1, 2L, "Robert")))
+  }
+
+  test("cache the de-duped view according to the live merge mode or an explicit override") {
+    val events = "lake.raw.cache_events"
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1), (1, 2), (2, 1), (2, 2)")
+    def check(name: String, mode: String, cache: Option[Boolean], expected: Boolean): Unit = {
+      val target = s"lake.raw.cache_$name"
+      spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg TBLPROPERTIES ('write.merge.mode' = '$mode')")
+      // Creation settings must have no effect on an existing sink.
+      val opposite = if (mode == "copy-on-write") "MoR" else "CoW"
+      val job = config.copy(source = Source(events), sink = Sink(Some(target), mergeMode = Some(opposite)),
+        stream = Stream(dir.resolve(s"cache_$name").toString, "availableNow"),
+        merge = Merge(Seq("id"), Seq("seq")), dedupe = Dedupe(cache = cache))
+      captureLogs("openlakeupsert.sql", Level.INFO) { messages =>
+        val query = SparkUpsert.start(spark, job)
+        try {
+          assert(query.awaitTermination(90000L))
+          if (expected) assertEquals(query.recentProgress.map(_.numInputRows).sum, 4L)
+        } finally if (query.isActive) query.stop()
+        assertEquals(messages.toString.contains("CACHE LAZY TABLE `deduped_batch_"), expected)
+        assertEquals(messages.toString.contains("UNCACHE TABLE IF EXISTS `deduped_batch_"), expected)
+        assert(spark.sharedState.cacheManager.isEmpty)
+      }
+    }
+    check("cow", "copy-on-write", None, expected = true)
+    check("mor", "merge-on-read", None, expected = false)
+    check("cow_off", "copy-on-write", Some(false), expected = false)
+    check("mor_on", "merge-on-read", Some(true), expected = true)
+  }
+
   test("one writer binds fresh rows on retry and on subsequent batches") {
     val target = "lake.raw.reused_sql"
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("op", Seq("D")))))
@@ -769,10 +816,16 @@ class SparkUpsertSuite extends munit.FunSuite {
 
     def write(batchId: Long, values: String): Unit = {
       val batch = spark.sql(s"SELECT id, name, seq, op FROM VALUES $values AS events(id, name, seq, op)")
-      writer.upsert(batch, batchId)
+      writer.upsert(batch, batchId)(currentSink(target))
     }
 
-    intercept[Exception](write(0L, "(CAST(NULL AS INT), 'Alice', 1, 'I')"))
+    captureLogs("openlakeupsert.sql", Level.INFO) { messages =>
+      intercept[Exception](write(0L, "(CAST(NULL AS INT), 'Alice', 1, 'I')"))
+      assert(messages.toString.contains("CACHE LAZY TABLE"))
+      assert(messages.toString.contains("UNCACHE TABLE IF EXISTS"))
+      assert(spark.sharedState.cacheManager.isEmpty)
+      assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
+    }
     write(0L, "(1, 'Alice', 1, 'I')")
     assertEquals(spark.table(target).collect().toList, List(Row(1, "Alice", 1, "I")))
     write(1L, "(1, 'Alicia', 2, 'U'), (1, NULL, 3, 'D')")
@@ -787,7 +840,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val rows = spark.sql("""SELECT id, seq, deleted FROM VALUES (1, 1, false), (1, 1, true),
                            | (2, 1, true), (2, 2, false), (2, 2, false) AS events(id, seq, deleted)""".stripMargin)
     val writer = new SparkUpsert.BatchWriter(job, rows.columns.toSeq, target)
-    writer.upsert(rows, batchId = 0L)
+    writer.upsert(rows, batchId = 0L)(currentSink(target))
     assertEquals(spark.table(target).select("id", "seq").orderBy("id").collect().toList,
       List(Row(1, 1), Row(2, 2)))
   }
@@ -799,7 +852,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     def rejected(c: Config, values: String, reason: String): Unit = {
       val rows = spark.sql(s"SELECT id, seq, deleted FROM VALUES $values AS src(id, seq, deleted)")
       val writer = new SparkUpsert.BatchWriter(c, rows.columns.toSeq, target)
-      var cause: Throwable = intercept[Exception](writer.upsert(rows, batchId = 0L))
+      var cause: Throwable = intercept[Exception](writer.upsert(rows, batchId = 0L)(currentSink(target)))
       while (cause.getCause != null) cause = cause.getCause
       assert(cause.getMessage.contains(reason), cause.toString)
       spark.catalog.refreshTable(target)

@@ -2,7 +2,7 @@ package openlakeupsert
 
 import org.apache.spark.sql.catalyst.expressions.Literal
 
-/** The two statements submitted by foreachBatch, in execution order. */
+/** The two data-processing statements. BatchWriter manages the temporary cache. */
 final case class BatchSql(dedupe: String, merge: String)
 
 object BatchSql {

@@ -186,20 +186,23 @@ startup stops. Apply the reported `ALTER` before restarting.
 
 ### Inspect the SQL for a batch
 
-At stream startup, the driver generates both SQL statements from the source
+At stream startup, the driver generates the de-dupe and MERGE SQL from the source
 projection. Each stream gets its own pair of view names. An additive schema
 restart regenerates both statements against the new projection.
 
 In `foreachBatch`, Spark registers the incoming rows as a fresh temporary view
-and runs the same two statements in order. The driver logs each statement at
+and runs the following steps. The driver logs each SQL statement at
 `INFO` under `openlakeupsert.sql` with the batch ID and sink.
 
 1. `CREATE TEMPORARY VIEW deduped_batch_… AS …` defines the validation and
    deduplication query. The soft-delete window computes the latest active row
    before the outer query selects the winner.
-2. `MERGE INTO … USING deduped_batch_…` applies the result to Iceberg.
+2. When caching is enabled, `CACHE LAZY TABLE deduped_batch_…` registers the
+   de-duped result for reuse. The first read during MERGE populates it.
+3. `MERGE INTO … USING deduped_batch_…` applies the result to Iceberg.
+4. `UNCACHE TABLE IF EXISTS deduped_batch_…` releases the batch cache even
+   if MERGE fails. Both temporary views are then dropped.
 
-The views are local to the Spark session and cleaned up after each batch.
 To enable just this logger in a driver with a higher log threshold, add these
 lines to its `log4j2.properties`.
 
@@ -210,7 +213,8 @@ logger.upsertSql.level = info
 
 To preview the statements without starting a stream or writing to Iceberg,
 call the same generator with a loaded config, source column names and sink identifier.
-The preview defaults to the view names `raw_batch` and `deduped_batch`.
+The preview shows the two data-processing statements. It defaults to the view
+names `raw_batch` and `deduped_batch`.
 
 ```scala
 val sql = openlakeupsert.BatchSql.generate(
@@ -221,6 +225,25 @@ val sql = openlakeupsert.BatchSql.generate(
 println(sql.dedupe)
 println(sql.merge)
 ```
+
+### Cache the de-duped batch
+
+Omit `dedupe.cache` to follow the sink's actual Iceberg `write.merge.mode`
+on each batch. Copy-on-write enables caching by default because MERGE can
+read its input more than once. Merge-on-read defaults to caching off. This
+also applies to existing tables and sinks created by custom SQL.
+
+Set `dedupe.cache` to `true` or `false` to override either default. The value
+can also come from the environment.
+
+```yaml
+dedupe:
+  cache: ${CACHE_DEDUPED_BATCH}
+```
+
+Caching uses executor storage for one batch. It can avoid duplicate input
+scans and inflated Spark input-row counts. It has no effect on checkpoint
+replay or the sink's Iceberg write mode.
 
 ### Reusing a checkpoint
 
@@ -378,12 +401,18 @@ commits offsets after `foreachBatch` returns, so the runner confirms progress
 when a higher batch ID starts in the same run. Idle triggers cannot erase that
 progress. Replaying the same batch ID or opening a query cannot reset the budget.
 Exhaustion propagates the original Spark failure. Startup failures, incompatible
-changes and other query errors stop immediately. `SparkUpsert.start` starts one
-query for callers that manage its lifecycle themselves.
+changes and other query errors stop immediately.
+
+For `trigger: availableNow`, `SparkUpsert.run(spark, config)` refreshes the
+sink in the calling Spark session after successful completion. A new
+`spark.table(...)` read then sees the committed rows. `SparkUpsert.start`
+returns a single asynchronous query. Callers managing that query can use
+`spark.catalog.refreshTable(...)` after awaiting termination.
 
 Spark may replay a batch if the driver stops after the MERGE and before the
-checkpoint commit. The generated MERGE skips equal versions on replay. Custom
-MERGEs must handle their own replays.
+checkpoint commit. The generated MERGE leaves equal versions unchanged on
+replay. Copy-on-write can still rewrite matched data files even when all
+row values stay the same. Custom MERGEs must handle their own replays.
 
 ## Pipeline settings
 

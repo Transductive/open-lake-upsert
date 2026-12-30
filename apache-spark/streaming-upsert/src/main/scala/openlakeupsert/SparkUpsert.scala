@@ -15,8 +15,15 @@ object SparkUpsert {
     "streaming-skip-delete-snapshots" -> "true"
   )
 
-  def run(spark: SparkSession, config: Config): Unit =
+  def run(spark: SparkSession, config: Config): Unit = {
     PipelineRunner.run(config.stream.maxRestarts)(progress => start(spark, config, progress))
+    // foreachBatch writes through the stream's session. Refresh the caller once
+    // after the final successful run, outside the batch commit and retry path.
+    if (config.stream.trigger == "availableNow") spark.withActive {
+      val sink = config.sink.table.getOrElse(IcebergTables.resolve(spark, config.source.table).defaultSink.sql)
+      spark.catalog.refreshTable(sink)
+    }
+  }
 
   def start(spark: SparkSession, config: Config): StreamingQuery =
     start(spark, config, new PipelineRunner.RunProgress)
@@ -53,9 +60,10 @@ object SparkUpsert {
           val current = IcebergTables.refresh(batch.sparkSession, source)
           require(sourceId == current.uuid, s"Source ${source.sql} was replaced during streaming")
           validateProjection(sourceSchema, current.icebergSchema, config.sink.evolveSchema)
-          writer.upsert(batch, batchId, () =>
+          writer.upsert(batch, batchId) {
             IcebergTables.checkSink(batch.sparkSession, sink, sourceId, sinkId,
-              config.stream.dropCheckpointWhenSinkRecreated))
+              config.stream.dropCheckpointWhenSinkRecreated)
+          }
         }
       }
       .start()
@@ -81,6 +89,8 @@ object SparkUpsert {
     private val input = "raw_batch_" + suffix
     private val output = "deduped_batch_" + suffix
     private val sql = BatchSql.build(config, columns, sink, input, output, mapping)
+    private val cacheSql = s"CACHE LAZY TABLE ${MergeSql.quote(output)}"
+    private val uncacheSql = s"UNCACHE TABLE IF EXISTS ${MergeSql.quote(output)}"
 
     def projectedSchema(spark: SparkSession, schema: StructType): StructType = mapping.projected match {
       case None => schema
@@ -104,13 +114,25 @@ object SparkUpsert {
       }
     }
 
-    def upsert(batch: DataFrame, batchId: Long, beforeMerge: () => Unit = () => ()): Unit = {
+    def upsert(batch: DataFrame, batchId: Long)(checkSink: => IcebergTables.TableState): Unit = {
+      val spark = batch.sparkSession
       sqlLog.info("Batch {} deduplication for {}\n{}", Long.box(batchId), sink, sql.dedupe)
       withDeduped(batch) {
-        beforeMerge()
-        sqlLog.info("Batch {} merge for {}\n{}", Long.box(batchId), sink, sql.merge)
-        batch.sparkSession.sql(sql.merge)
-        ()
+        // Always check the UUID, including when the cache policy is explicit.
+        val target = checkSink
+        val cache = config.dedupe.cache.getOrElse(target.copyOnWrite)
+        try {
+          if (cache) {
+            sqlLog.info("Batch {} cache for {}\n{}", Long.box(batchId), sink, cacheSql)
+            spark.sql(cacheSql)
+          }
+          sqlLog.info("Batch {} merge for {}\n{}", Long.box(batchId), sink, sql.merge)
+          spark.sql(sql.merge)
+          ()
+        } finally if (cache) {
+          sqlLog.info("Batch {} uncache for {}\n{}", Long.box(batchId), sink, uncacheSql)
+          spark.sql(uncacheSql)
+        }
       }
     }
 

@@ -54,6 +54,16 @@ class ConfigSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](read("-1"))
   }
 
+  test("dedupe cache defaults to the sink mode and accepts boolean and environment overrides") {
+    val env = Map("ROOT" -> "/tmp", "CACHE" -> "false")
+    def read(value: String) = Config.parse(yaml + s"dedupe: {cache: $value}\n", env).dedupe.cache
+    assertEquals(Config.parse(yaml, env).dedupe.cache, None)
+    assertEquals(read("true"), Some(true))
+    assertEquals(read("false"), Some(false))
+    assertEquals(read("'${CACHE}'"), Some(false))
+    intercept[com.fasterxml.jackson.core.JsonProcessingException](read("sometimes"))
+  }
+
   test("sink merge modes support Iceberg names, abbreviations and environment variables") {
     def read(value: String): Sink =
       Config.parse(yaml + "sink: {mergeMode: '${MODE}'}\n", Map("ROOT" -> "/tmp", "MODE" -> value)).sink

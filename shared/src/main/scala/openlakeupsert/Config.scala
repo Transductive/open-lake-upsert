@@ -6,6 +6,7 @@ import java.util.regex.Matcher
 
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize
 import com.fasterxml.jackson.databind.node.{ArrayNode, ObjectNode, TextNode}
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
@@ -40,7 +41,8 @@ case class Sink(
 case class Dedupe(
     enabled: Boolean = true,
     orderBy: Seq[String] = Seq.empty,
-    sql: Option[String] = None
+    sql: Option[String] = None,
+    @JsonDeserialize(contentAs = classOf[java.lang.Boolean]) cache: Option[Boolean] = None
 )
 case class SoftDelete(column: String, values: Seq[String] = Seq("true"))
 case class Merge(

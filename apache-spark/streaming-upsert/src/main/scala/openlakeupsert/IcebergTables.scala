@@ -1,7 +1,7 @@
 package openlakeupsert
 
 import java.util.UUID
-import org.apache.iceberg.Schema
+import org.apache.iceberg.{RowLevelOperationMode, Schema, TableProperties}
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
@@ -34,6 +34,10 @@ private[openlakeupsert] object IcebergTables {
 
   final class TableState(table: Table) {
     val uuid: UUID = UUID.fromString(table.id())
+    def copyOnWrite: Boolean = {
+      val mode = table.properties().getOrDefault(TableProperties.MERGE_MODE, TableProperties.MERGE_MODE_DEFAULT)
+      RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode)
+    }
     // A live sink check only needs its identity.
     lazy val schema: StructType = new TableInfo.Builder().withColumns(table.columns()).build().schema()
     // Use the same Spark catalog result. Spark's StructType alone loses Iceberg field IDs.
@@ -73,9 +77,9 @@ private[openlakeupsert] object IcebergTables {
     Some(table)
   }
 
-  def checkSink(spark: SparkSession, sink: TableRef, sourceId: UUID, expected: UUID, recover: Boolean): Unit = {
+  def checkSink(spark: SparkSession, sink: TableRef, sourceId: UUID, expected: UUID, recover: Boolean): TableState = {
     val reason = lookupSink(spark, sink, sourceId) match {
-      case Some(current) if current.uuid == expected => return
+      case Some(current) if current.uuid == expected => return current
       case Some(current) => s"Sink ${sink.sql} was replaced (expected $expected, found ${current.uuid})"
       case None => s"Sink ${sink.sql} is missing"
     }
