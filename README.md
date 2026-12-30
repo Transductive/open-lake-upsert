@@ -360,6 +360,16 @@ Use a nonempty list of scalar values. Quote string codes for clarity, especially
 YAML null tokens such as `"null"`. For example, a string operation column can use
 `softDelete: {column: operation, values: ["DELETE", "D"]}`.
 
+For date and timestamp markers, Spark casts each configured value to the source
+column type and compares the result. Startup fails if the cast fails. You can
+rely on Spark's conversions when several inputs should match the same marker.
+
+- For `DATE`, Spark can ignore a time or other text after a space. Both
+  `"2026-01-01 08:30:00"` and `"2026-01-01 anything"` match `2026-01-01`.
+- For `TIMESTAMP` and `TIMESTAMP_NTZ`, you can supply whole seconds, milliseconds
+  or finer fractions. Spark [truncates fractions to microseconds](https://spark.apache.org/docs/4.1.4/sql-ref-datetime-pattern.html).
+  For example, `"2026-01-01 09:12:13.1234568"` matches `2026-01-01 09:12:13.123456`.
+
 If an earlier run misread a code, review affected rows. Correcting the YAML and
 resuming the same checkpoint skips batches that already committed.
 
