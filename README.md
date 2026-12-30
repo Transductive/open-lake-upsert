@@ -12,6 +12,7 @@ includes the [shared YAML configuration model and parser](shared/).
 | --- | --- | --- |
 | `streamingUpsert` | [apache-spark/streaming-upsert](apache-spark/streaming-upsert/) | `openlakeupsert.Main` |
 | `microbatchUpsert` | [duckdb/microbatch-upsert](duckdb/microbatch-upsert/) | `openlakeupsert.DuckDbUpsert` |
+| `lakecursorPlugin` (optional) | [apache-spark/lakecursor-plugin](apache-spark/lakecursor-plugin/) | Spark reporting plugin |
 
 The DuckDB scaffold accepts `engine: duckdb`, validates the configuration and exits
 with an experimental backend message. Micro-batch execution is pending.
@@ -49,10 +50,23 @@ Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 
 ### Optional Lakecursor reporting
 
-Omit `lakecursor` or set `enabled: false` to run without a listener. Disabled
-jobs skip the remaining Lakecursor settings and need no reporting environment
-variables. To enable reporting, add this top-level block to a Spark pipeline
-and set `LAKECURSOR_ENDPOINT` on the driver, for example to `http://lakecursor:7878`.
+The default Spark JAR and Basis image build without downloading or bundling
+Lakecursor. Omit `lakecursor` or set `enabled: false` to skip plugin discovery,
+listener registration and reporting environment variables, even if the plugin
+is installed.
+
+To install the plugin, choose one of these options from the repository root.
+
+- **Docker** — build the [Lakecursor image](#run-spark-on-basis). Its default
+  command supplies the plugin to Spark.
+- **spark-submit** — run `sbt lakecursorPlugin/package` and add
+  `--jars apache-spark/lakecursor-plugin/target/open-lake-upsert-lakecursor.jar`
+  before the application JAR. When running from `apache-spark/streaming-upsert`,
+  use `../lakecursor-plugin/target/open-lake-upsert-lakecursor.jar`.
+
+To enable reporting, add this top-level block to a Spark pipeline and set
+`LAKECURSOR_ENDPOINT` on the driver, for example to `http://lakecursor:7878`.
+If enabled without the plugin, startup fails before sink DDL or checkpoint changes.
 
 ```yaml
 lakecursor:
@@ -435,8 +449,16 @@ The version tag follows Basis rebuilds for this Spark release. To select an
 immutable digest or a local Basis build, pass `--build-arg BASIS_IMAGE=...`.
 For a local tag, omit `--pull`. The build checks Spark, Scala, Jackson and
 Iceberg JAR names against the versions in [build.sbt](apache-spark/streaming-upsert/build.sbt).
-It includes the application, Lakecursor, the Iceberg Spark runtime and the
-Iceberg AWS bundle. Startup needs no package downloads.
+It includes the application, the Iceberg Spark runtime and the Iceberg AWS
+bundle. Startup needs no package downloads.
+
+For [Lakecursor reporting](#optional-lakecursor-reporting), build the optional
+target and use its tag in the run command below. Pass `-e LAKECURSOR_ENDPOINT`
+and enable reporting in your YAML.
+
+```sh
+docker build --target lakecursor -f apache-spark/streaming-upsert/Dockerfile -t open-lake-upsert:4.1.4-lakecursor .
+```
 
 ### Run a pipeline
 
@@ -464,6 +486,8 @@ The AWS bundle provides Glue and Iceberg S3FileIO. Spark checkpoints on
 Set `-e JAVA_VERSION=21` for Java 21. For cluster submission, override the
 default command with `spark-submit`, your master and deployment options,
 then `--class openlakeupsert.Main /opt/spark/open-lake-upsert.jar /config/pipeline.yaml`.
+For the Lakecursor image, include `--jars /opt/spark/open-lake-upsert-lakecursor.jar`
+before `--class` when overriding its command.
 Use the same image and Java version on workers, mount the YAML on the driver
 and use shared checkpoint storage. The image sets `JAVA_TOOL_OPTIONS` to load
 Zstandard and Snappy from `/opt/spark/native` so `/tmp` can stay `noexec`.
@@ -485,23 +509,29 @@ docker run --rm --network none --hostname localhost --read-only \
 
 ## Build the subprojects
 
-With JDK 17 or 21 and sbt, run `sbt test package` from the repository root to build
-both projects. To select one project from the root, use its sbt ID.
+With JDK 17 or 21 and sbt, run `sbt test package` from the repository root to
+build Spark and DuckDB. To select one project from the root, use its sbt ID.
 
 ```sh
 sbt streamingUpsert/test streamingUpsert/package
 sbt microbatchUpsert/package
 ```
 
-Each directory also has its own `build.sbt`. Run `sbt package` there to build just
-that project's JAR under `target/scala-2.13/`.
+You can also run `sbt package` in either engine directory to build just that
+engine's JAR under `target/scala-2.13/`.
 
-The Spark build verifies the SHA-256 digest of the
+The optional plugin has a separate build and test suite. Run these from the root.
+
+```sh
+sbt lakecursorPlugin/test lakecursorPlugin/package
+```
+
+Only the plugin build downloads and verifies the SHA-256 digest of the
 [Lakecursor v0.0.3 SDK](https://github.com/Transductive/lakecursor/releases/tag/v0.0.3)
 and uses `tar` to extract `lakecursor-spark-iceberg-4.1_2.13-0.0.3.jar`.
-It bundles this [Spark 4.1 reader](https://github.com/Transductive/lakecursor/blob/v0.0.3/apache-spark/apache-iceberg/v4.1.x/README.md)
-in the application JAR. HTTP(S) reporting needs no extra `--jars` argument.
-DuckDB builds independently.
+The plugin JAR bundles the [Spark 4.1 reader](https://github.com/Transductive/lakecursor/blob/v0.0.3/apache-spark/apache-iceberg/v4.1.x/README.md)
+and registers the adapter through Java's `ServiceLoader`. The same Spark
+application JAR runs with or without it.
 
 ## Run Spark
 

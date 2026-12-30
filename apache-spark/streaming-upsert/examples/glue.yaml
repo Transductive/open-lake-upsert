@@ -5,7 +5,7 @@ spark:
   spark.sql.catalog.lake.io-impl: org.apache.iceberg.aws.s3.S3FileIO
   spark.sql.catalog.lake.warehouse: ${ICEBERG_WAREHOUSE}
 
-# Set enabled to true and supply LAKECURSOR_ENDPOINT on the driver to report progress.
+# With the Lakecursor plugin installed, set enabled to true and supply LAKECURSOR_ENDPOINT on the driver.
 lakecursor:
   enabled: false
   endpoint: ${LAKECURSOR_ENDPOINT}

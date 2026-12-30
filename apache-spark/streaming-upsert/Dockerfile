@@ -14,6 +14,19 @@ RUN --mount=type=cache,target=/root/.sbt \
     java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
       -jar /tmp/sbt.jar stageBasis
 
+# Only the lakecursor target needs the optional SDK and service provider.
+FROM build AS plugin-build
+WORKDIR /src
+COPY build.sbt ./
+COPY project/build.properties project/
+COPY duckdb/microbatch-upsert/build.sbt duckdb/microbatch-upsert/
+COPY apache-spark/lakecursor-plugin/build.sbt apache-spark/lakecursor-plugin/
+COPY apache-spark/lakecursor-plugin/src/main apache-spark/lakecursor-plugin/src/main
+RUN --mount=type=cache,target=/root/.sbt \
+    --mount=type=cache,target=/root/.cache/coursier \
+    java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
+      -jar /tmp/sbt.jar lakecursorPlugin/package
+
 FROM ${BASIS_IMAGE} AS basis
 
 # Iceberg's Parquet codecs otherwise extract shared libraries into /tmp at runtime.
@@ -26,7 +39,7 @@ RUN set -eu; arch="$(uname -m)"; zstd_arch="$arch"; \
     unzip -p "$SPARK_HOME"/jars/snappy-java-*.jar "org/xerial/snappy/native/Linux/$arch/libsnappyjava.so" > /tmp/native/libsnappyjava.so; \
     test -s /tmp/native/libzstd-jni.so && test -s /tmp/native/libsnappyjava.so
 
-FROM basis
+FROM basis AS runtime
 # Keep Basis's non-root user and entrypoint. Resolve connectors at build time only.
 COPY --from=codecs --chown=0:0 /tmp/native/ /opt/spark/native/
 ENV JAVA_TOOL_OPTIONS="-DZstdNativePath=/opt/spark/native/libzstd-jni.so -Dorg.xerial.snappy.lib.path=/opt/spark/native"
@@ -45,3 +58,10 @@ RUN --mount=from=build,source=/src/apache-spark/streaming-upsert/target/basis/re
     done < /tmp/required-jars
 
 CMD ["spark-submit", "--master", "local[2]", "--class", "openlakeupsert.Main", "/opt/spark/open-lake-upsert.jar", "/config/pipeline.yaml"]
+
+FROM runtime AS lakecursor
+COPY --from=plugin-build --chmod=0644 /src/apache-spark/lakecursor-plugin/target/open-lake-upsert-lakecursor.jar /opt/spark/
+CMD ["spark-submit", "--master", "local[2]", "--jars", "/opt/spark/open-lake-upsert-lakecursor.jar", "--class", "openlakeupsert.Main", "/opt/spark/open-lake-upsert.jar", "/config/pipeline.yaml"]
+
+# Keep the default image free of optional plugins.
+FROM runtime AS core

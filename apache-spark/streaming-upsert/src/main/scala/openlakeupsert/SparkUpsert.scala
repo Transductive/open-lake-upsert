@@ -45,7 +45,7 @@ object SparkUpsert {
     require(DataType.equalsIgnoreNullability(input.schema, schema),
       "Stream projection differs from the refreshed source schema")
     val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
-    val reporting = LakecursorReporting.settings(config.lakecursor, source, sink)
+    val reporting = Reporting.prepare(config, source, sink)
     val columns = input.columns.toSeq
     val resolved = mapping.resolveSource(config, columns)
     val writer = new BatchWriter(resolved, input.schema, sink.sql, mapping)
@@ -69,7 +69,7 @@ object SparkUpsert {
         }
       }
     reporting match {
-      case Some(settings) => LakecursorReporting.start(spark, settings, stream)
+      case Some(reporter) => reporter.start(spark, stream)
       case None => PipelineRunner.QueryRun(stream.start())
     }
   }
