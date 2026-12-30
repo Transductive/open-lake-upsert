@@ -3,7 +3,8 @@ package openlakeupsert
 private[openlakeupsert] object MergeSql {
   def quote(name: String): String = "`" + name.replace("`", "``") + "`"
 
-  def generate(config: Config, columns: Seq[String], sink: String, view: String, active: String): String = {
+  def generate(config: Config, columns: Seq[String], sink: String, view: String, active: String,
+               sameName: (String, String) => Boolean): String = {
     val merge = config.merge
     val on = merge.primaryKeys.map(quote).map(key => s"t.$key = s.$key").mkString("\n  AND ")
     val order = config.orderBy.map(quote)
@@ -23,9 +24,10 @@ private[openlakeupsert] object MergeSql {
          |""".stripMargin
     }.getOrElse("")
 
+    val winnerFields = markerFields ++ merge.primaryKeys
     def incoming(name: String): String = {
       val field = quote(name)
-      if (merge.softDelete.isEmpty || markerFields.contains(name) || merge.primaryKeys.contains(name)) s"s.$field"
+      if (merge.softDelete.isEmpty || winnerFields.exists(sameName(_, name))) s"s.$field"
       else s"IF($activeRow IS NULL, s.$field, $activeRow.$field)"
     }
     val assignments = columns.map(name => s"${quote(name)} = ${incoming(name)}").mkString(",\n    ")

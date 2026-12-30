@@ -48,6 +48,19 @@ Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 
 ### Type checks before sink DDL
 
+Column matching follows the Spark session's `spark.sql.caseSensitive` setting.
+With case-insensitive matching, `amount` and `AMOUNT` refer to the same column.
+For a generated MERGE, a projected `amount DECIMAL(12,2)` therefore requires
+`AMOUNT DECIMAL(12,2)` if that is the sink spelling. A different scale fails
+validation even with `sink.evolveSchema: true`. An ambiguous match also fails
+before sink DDL or checkpoint changes. With case-sensitive matching, use exact
+names. Spark treats differently cased columns as distinct.
+
+Configured keys, ordering fields and the soft-delete marker resolve against the
+source. The checkpoint records the source spelling of the keys, so changing only
+their capitalization in YAML is safe in a case-insensitive session. An actual
+source column rename still triggers the [source evolution checks](#source-evolution).
+
 Use `INT` for narrow integers in Spark SQL. Spark accepts `TINYINT` and
 `SMALLINT` in a table definition, but reads those Iceberg columns back as
 `INT`. The pipeline rejects those two declarations before executing a generated
@@ -473,7 +486,7 @@ does not consume a retry.
 
 - `source.options` passes Iceberg reader settings through to Spark. `stream.trigger`
   accepts a processing interval (default `1 minute`) or `availableNow` for a bounded run.
-- `merge.primaryKeys` takes one or more top-level column names, with the source spelling.
+- `merge.primaryKeys` takes one or more top-level column names resolved against the source.
   Null keys fail the batch. Only the keys participate in the match.
 - Every upsert requires a deduplication strategy. Specify ordering columns for the
   built-in window or provide `dedupe.sql`. Setting `dedupe.enabled: false` fails validation.

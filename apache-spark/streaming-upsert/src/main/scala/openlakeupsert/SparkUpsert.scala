@@ -45,9 +45,11 @@ object SparkUpsert {
     require(DataType.equalsIgnoreNullability(input.schema, schema),
       "Stream projection differs from the refreshed source schema")
     val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
-    val writer = new BatchWriter(config, input.columns.toSeq, sink.sql, mapping)
+    val columns = input.columns.toSeq
+    val resolved = mapping.resolveSource(config, columns)
+    val writer = new BatchWriter(resolved, columns, sink.sql, mapping)
     val projected = SqlValidation.checking("dedupe.sql")(writer.projectedSchema(spark, schema))
-    val sinkId = IcebergTables.prepare(spark, config, source, initial, sink, projected, mapping.written, target =>
+    val sinkId = IcebergTables.prepare(spark, resolved, source, initial, sink, projected, mapping, target =>
       writer.verify(spark, input.schema, sink, target))
 
     input.writeStream

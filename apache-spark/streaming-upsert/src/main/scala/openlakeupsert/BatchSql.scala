@@ -16,7 +16,8 @@ object BatchSql {
       outputView: String = "deduped_batch"
   ): BatchSql = {
     config.validate()
-    build(config, columns, sink, inputView, outputView, SqlValidation.preview(config))
+    val mapping = SqlValidation.preview(config)
+    build(mapping.resolveSource(config, columns), columns, sink, inputView, outputView, mapping)
   }
 
   private[openlakeupsert] def build(config: Config, columns: Seq[String], sink: String,
@@ -34,7 +35,7 @@ object BatchSql {
     }
     val merge = config.merge.sql match {
       case Some(sql) => sql.replace("{{sink}}", sink).replace("{{batch}}", output)
-      case None => MergeSql.generate(config, projected, sink, output, active)
+      case None => MergeSql.generate(config, projected, sink, output, active, mapping.sameName)
     }
     BatchSql(s"CREATE TEMPORARY VIEW $output AS\n$query", merge)
   }

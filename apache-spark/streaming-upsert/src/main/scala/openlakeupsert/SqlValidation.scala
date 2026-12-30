@@ -107,13 +107,37 @@ private[openlakeupsert] object SqlValidation {
       }
   }
 
-  case class Mapping(projected: Option[Seq[String]], written: Option[Seq[String]])
+  case class Mapping(projected: Option[Seq[String]], written: Option[Seq[String]],
+                     sameName: (String, String) => Boolean) {
+    def resolve(name: String, columns: Seq[String], table: String): Option[String] = {
+      val matches = columns.filter(sameName(_, name))
+      require(matches.size <= 1, s"Ambiguous column '$name' in $table. Matches ${matches.mkString(", ")}")
+      matches.headOption
+    }
+
+    // Use the source spelling in generated SQL and in the checkpoint's key set.
+    def resolveSource(config: Config, columns: Seq[String]): Config = {
+      def column(name: String): String = resolve(name, columns, config.source.table).getOrElse {
+        throw new IllegalArgumentException(s"Unknown column '$name' in ${config.source.table}")
+      }
+      val merge = config.merge
+      val resolved = config.copy(
+        merge = merge.copy(primaryKeys = merge.primaryKeys.map(column), orderBy = merge.orderBy.map(column),
+          softDelete = merge.softDelete.map(marker => marker.copy(column = column(marker.column)))),
+        dedupe = config.dedupe.copy(orderBy = config.dedupe.orderBy.map(column)))
+      // Different spellings can refer to one key, ordering field or marker.
+      if (resolved != config) resolved.validate()
+      resolved
+    }
+  }
 
   def validate(spark: SparkSession, config: Config): Mapping =
     inspect(config, spark.sessionState.sqlParser, spark.sessionState.conf.resolver)
 
   def preview(config: Config): Mapping = SparkSession.getActiveSession match {
     case Some(spark) => validate(spark, config)
+    case None if config.spark.get("spark.sql.caseSensitive").exists(_.toBoolean) =>
+      inspect(config, CatalystSqlParser, _ == _)
     case None => inspect(config, CatalystSqlParser, _.equalsIgnoreCase(_))
   }
 
@@ -234,6 +258,6 @@ private[openlakeupsert] object SqlValidation {
         case _ => throw new IllegalArgumentException("merge.sql must be a single MERGE INTO statement")
       }
     }
-    Mapping(projected, written)
+    Mapping(projected, written, sameName)
   }
 }

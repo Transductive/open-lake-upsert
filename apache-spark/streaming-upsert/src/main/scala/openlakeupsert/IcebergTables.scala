@@ -6,7 +6,7 @@ import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, ResolvedIdentifier, TableAlreadyExistsException, UnresolvedIdentifier}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableInfo}
-import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType}
 import org.slf4j.LoggerFactory
 
 import scala.jdk.CollectionConverters._
@@ -85,7 +85,7 @@ private[openlakeupsert] object IcebergTables {
   }
 
   def prepare(spark: SparkSession, config: Config, source: TableRef, initial: TableState,
-              sink: TableRef, projected: StructType, written: Option[Seq[String]],
+              sink: TableRef, projected: StructType, mapping: SqlValidation.Mapping,
               verify: Option[StructType] => Unit): UUID = {
     require(!source.sql.equalsIgnoreCase(sink.sql), "Source and sink must be different tables")
 
@@ -93,9 +93,6 @@ private[openlakeupsert] object IcebergTables {
     val merge = config.merge
     val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration, initial, merge.primaryKeys)
     checkpoint.checkSource(config.sink.evolveSchema)
-    val referenced = merge.primaryKeys ++ config.orderBy ++ merge.softDelete.map(_.column)
-    val unknown = referenced.distinct.filterNot(sourceFields.fieldNames.contains)
-    require(unknown.isEmpty, s"Unknown columns in ${source.sql}: ${unknown.mkString(", ")}")
     if (merge.softDelete.isDefined) {
       val leading = sourceFields(config.orderBy.head)
       leading.dataType match {
@@ -106,23 +103,37 @@ private[openlakeupsert] object IcebergTables {
       }
     }
 
-    val sameName = spark.sessionState.conf.resolver
-    val evolvable = projected.filter(field => written.forall(_.exists(sameName(_, field.name))))
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    val evolvable = projected.filter(field => mapping.written.forall(_.exists(mapping.sameName(_, field.name))))
 
     def validateTarget(existing: StructType, preview: Boolean): Option[String] = {
-      val missingKeys = merge.primaryKeys.filterNot(existing.fieldNames.contains)
-      require(missingKeys.isEmpty, s"Missing primary key columns in ${sink.sql}: ${missingKeys.mkString(", ")}")
-      val required = if (merge.sql.isDefined) merge.primaryKeys else projected.fieldNames.toSeq
-      required.filter(existing.fieldNames.contains).foreach { name =>
-        val expected = if (merge.primaryKeys.contains(name)) sourceFields(name) else projected(name)
-        require(DataType.equalsIgnoreNullability(expected.dataType, existing(name).dataType),
-          s"Incompatible column '$name' in ${sink.sql}")
+      val names = existing.fieldNames.toSeq
+      def lookup(name: String): Option[StructField] =
+        mapping.resolve(name, names, sink.sql).map(existing(_))
+      def checkType(expected: StructField, actual: StructField): Unit = {
+        val compatible = if (caseSensitive) DataType.equalsIgnoreNullability(expected.dataType, actual.dataType)
+          else DataType.equalsIgnoreCaseAndNullability(expected.dataType, actual.dataType)
+        require(compatible, s"Incompatible column '${expected.name}' in ${sink.sql}. " +
+          s"Expected ${expected.dataType.sql}, found '${actual.name}' with type ${actual.dataType.sql}")
       }
-      val missing = required.filterNot(existing.fieldNames.contains)
-      require(missing.isEmpty || config.sink.evolveSchema,
-        s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
+
+      merge.primaryKeys.foreach { key =>
+        val actual = lookup(key).getOrElse {
+          throw new IllegalArgumentException(s"Missing primary key column '$key' in ${sink.sql}")
+        }
+        checkType(sourceFields(key), actual)
+      }
+      // Use the same match for type checks and ADD COLUMNS. Custom MERGE assignments
+      // can transform non-key types and are checked by Spark's analyzer.
+      val missing = evolvable.filter { field =>
+        val actual = lookup(field.name)
+        if (merge.sql.isEmpty) actual.foreach(checkType(field, _))
+        actual.isEmpty
+      }
+      require(missing.isEmpty || config.sink.evolveSchema || merge.sql.isDefined,
+        s"Missing columns in ${sink.sql}: ${missing.map(_.name).mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
       val additions = if (!config.sink.evolveSchema) Seq.empty else
-        evolvable.filterNot(field => existing.fieldNames.exists(sameName(_, field.name))).map(_.copy(nullable = true)).toSeq
+        missing.map(_.copy(nullable = true)).toSeq
       val alter = Option.when(additions.nonEmpty) {
         val fields = StructType(additions)
         val sql = s"ALTER TABLE ${sink.sql} ADD COLUMNS (${fields.toDDL})"

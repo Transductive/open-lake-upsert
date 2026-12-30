@@ -159,6 +159,93 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(typeError.getMessage.contains("integer sequence or event timestamp"))
   }
 
+  test("case differences cannot bypass sink type checks before CREATE, evolution or checkpoint writes") {
+    val session = spark.newSession()
+    session.conf.set("spark.sql.caseSensitive", "false")
+    val events = "lake.raw.case_amounts"
+    session.sql(s"CREATE TABLE $events (id BIGINT, seq BIGINT, amount DECIMAL(12,2), label STRING) USING iceberg")
+    session.sql(s"INSERT INTO $events VALUES (1, 9007199254740992, 42.75, 'Alice')")
+    for {
+      (field, definition) <- Seq(
+        "amount" -> "id BIGINT, SEQ BIGINT, AMOUNT DECIMAL(12,0)",
+        "seq" -> "id BIGINT, SEQ DOUBLE, AMOUNT DECIMAL(12,2)",
+        "id" -> "ID DOUBLE, SEQ BIGINT, AMOUNT DECIMAL(12,2)")
+      existing <- Seq(true, false)
+    } {
+      val name = s"case_${field}_$existing"
+      val target = "lake.raw." + name
+      val progress = dir.resolve(name)
+      val ddl = s"CREATE TABLE {{sink}} ($definition) USING iceberg"
+      if (existing) session.sql(ddl.replace("{{sink}}", target))
+      val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+        sink = Sink(Some(target), Option.unless(existing)(ddl), evolveSchema = true),
+        merge = Merge(Seq("id"), Seq("seq")))
+      val error = intercept[IllegalArgumentException](SparkUpsert.run(session, job))
+      assert(error.getMessage.contains(s"Incompatible column '$field'"), error.getMessage)
+      assert(!Files.exists(progress))
+      assertEquals(session.catalog.tableExists(target), existing)
+      if (existing) {
+        session.catalog.refreshTable(target)
+        assert(!session.table(target).columns.contains("label"))
+        assert(session.table(target).isEmpty)
+      }
+    }
+  }
+
+  test("mixed-case keys, ordering and marker preserve exact values and resume with the source spelling") {
+    val session = spark.newSession()
+    session.conf.set("spark.sql.caseSensitive", "false")
+    val events = "lake.raw.mixed_events"
+    val target = "lake.raw.mixed_state"
+    val progress = dir.resolve("mixed")
+    session.sql(s"CREATE TABLE $events (id BIGINT, seq BIGINT, amount DECIMAL(12,2), deleted BOOLEAN) USING iceberg")
+    session.sql(s"INSERT INTO $events VALUES (1, 9007199254740992, 42.75, false)")
+    val ddl = "CREATE TABLE {{sink}} (ID BIGINT, SEQ BIGINT, AMOUNT DECIMAL(12,2), DELETED BOOLEAN) USING iceberg"
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      sink = Sink(Some(target), Some(ddl)), merge = Merge(Seq("Id"), Seq("SeQ"), Some(SoftDelete("Deleted"))))
+    SparkUpsert.run(session, job)
+    val original = Files.readString(progress.resolve("metadata"))
+    assertEquals(session.table(target).head().getDecimal(2).toPlainString, "42.75")
+
+    val resumed = job.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
+    session.sql(s"INSERT INTO $events VALUES (1, 9007199254740993, 51.25, false)")
+    SparkUpsert.run(session, resumed)
+    assertEquals(session.table(target).head().getLong(1), 9007199254740993L)
+    session.sql(s"ALTER TABLE $events ADD COLUMN region STRING")
+    session.sql(s"INSERT INTO $events VALUES (1, 9007199254740994, 64.80, false, 'east'), " +
+      "(1, 9007199254740995, NULL, true, NULL)")
+    SparkUpsert.run(session, job.copy(sink = job.sink.copy(evolveSchema = true)))
+    assertEquals(session.table(target).columns.toList, List("ID", "SEQ", "AMOUNT", "DELETED", "region"))
+    assertEquals(session.table(target).collect().toList,
+      List(Row(1L, 9007199254740995L, new java.math.BigDecimal("64.80"), true, "east")))
+    assertEquals(Files.readString(progress.resolve("metadata")), original)
+  }
+
+  test("the session resolver rejects ambiguous matches and respects exact spelling in case-sensitive mode") {
+    val strict = spark.newSession()
+    strict.conf.set("spark.sql.caseSensitive", "true")
+    val folded = spark.newSession()
+    folded.conf.set("spark.sql.caseSensitive", "false")
+    val events = "lake.raw.strict_events"
+    val target = "lake.raw.strict_state"
+    val progress = dir.resolve("strict")
+    strict.sql(s"CREATE TABLE $events (id INT, seq BIGINT, amount INT) USING iceberg")
+    strict.sql(s"INSERT INTO $events VALUES (1, 1, 42)")
+    strict.sql(s"CREATE TABLE $target (id INT, seq BIGINT, amount INT, AMOUNT INT) USING iceberg")
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      sink = Sink(Some(target), evolveSchema = true), merge = Merge(Seq("id"), Seq("seq")))
+    def reject(session: SparkSession, c: Config, reason: String): Unit = {
+      val error = intercept[IllegalArgumentException](SparkUpsert.run(session, c))
+      assert(error.getMessage.contains(reason), error.getMessage)
+      assert(!Files.exists(progress))
+    }
+    reject(folded, job, "Ambiguous column 'amount'")
+    reject(folded, job.copy(merge = Merge(Seq("id", "ID"), Seq("seq"))), "distinct column names")
+    reject(strict, job.copy(merge = Merge(Seq("ID"), Seq("seq"))), "Unknown column 'ID'")
+    SparkUpsert.run(strict, job)
+    assertEquals(strict.table(target).collect().toList, List(Row(1, 1L, 42, null)))
+  }
+
   test("different catalog aliases resolving to the same UUID cannot write or evolve the source") {
     val target = "mirror.raw.customers"
     val progress = dir.resolve("self-merge")
@@ -545,7 +632,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val initial = IcebergTables.refresh(spark, IcebergTables.resolve(spark, source))
     var checks = 0
     IcebergTables.prepare(spark, job, IcebergTables.resolve(spark, source), initial,
-      IcebergTables.resolve(spark, target), initial.schema, None, _ => {
+      IcebergTables.resolve(spark, target), initial.schema, SqlValidation.validate(spark, job), _ => {
         checks += 1
         if (checks == 1) {
           spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg")
