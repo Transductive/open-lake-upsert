@@ -151,13 +151,33 @@ class SparkUpsertSuite extends munit.FunSuite {
       List(Row(1, "Alicia", 3L, "D"), Row(2, "Alicia", 3L, "D"), Row(3, "Alicia", 3L, "DELETE")))
   }
 
+  test("one writer binds fresh rows on retry and on subsequent batches") {
+    val target = "lake.raw.reused_sql"
+    val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("op", Seq("D")))))
+    spark.sql(s"CREATE TABLE $target (id INT, name STRING, seq INT, op STRING) USING iceberg")
+    val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
+
+    def write(batchId: Long, values: String): Unit = {
+      val batch = spark.sql(s"SELECT * FROM VALUES $values AS events(id, name, seq, op)")
+      writer.upsert(batch, batchId)
+    }
+
+    intercept[Exception](write(0L, "(1, 'Alice', 1, 'I'), (1, 'conflict', 1, 'U')"))
+    write(0L, "(1, 'Alice', 1, 'I')")
+    assertEquals(spark.table(target).collect().toList, List(Row(1, "Alice", 1, "I")))
+    write(1L, "(1, 'Alicia', 2, 'U'), (1, NULL, 3, 'D')")
+    assertEquals(spark.table(target).collect().toList, List(Row(1, "Alicia", 3, "D")))
+    assert(spark.sql("SHOW VIEWS LIKE 'raw_batch_*|deduped_batch_*'").isEmpty)
+  }
+
   test("reject null or ambiguous soft-delete versions and duplicate custom results before writing") {
     val target = "lake.raw.invalid_rows"
     spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
     def rejected(c: Config, values: String, reason: String): Unit = {
       val rows = spark.sql(s"SELECT * FROM VALUES $values AS src(id, seq, deleted)")
-      var cause: Throwable = intercept[Exception](SparkUpsert.upsert(rows, c, target, batchId = 0L))
+      val writer = new SparkUpsert.BatchWriter(c, rows.columns.toSeq, target)
+      var cause: Throwable = intercept[Exception](writer.upsert(rows, batchId = 0L))
       while (cause.getCause != null) cause = cause.getCause
       assert(cause.getMessage.contains(reason), cause.toString)
       spark.catalog.refreshTable(target)

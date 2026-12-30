@@ -46,6 +46,7 @@ object SparkUpsert {
     }
     val input = spark.readStream.options(defaults ++ config.source.options).table(source.sql)
     val sink = IcebergTables.prepare(spark, config, source, schema)
+    val writer = new BatchWriter(config, input.columns.toSeq, sink.sql)
 
     input.writeStream
       .trigger(trigger)
@@ -60,26 +61,30 @@ object SparkUpsert {
           }
           throw new IllegalStateException("Source schema changed beyond top-level additions. Review the sink mapping")
         }
-        upsert(batch, config, sink.sql, batchId)
+        writer.upsert(batch, batchId)
       }
       .start()
   }
 
-  private[openlakeupsert] def upsert(batch: DataFrame, config: Config, sink: String, batchId: Long): Unit = {
-    val spark = batch.sparkSession
-    val suffix = s"${batchId}_${UUID.randomUUID().toString.replace("-", "").take(12)}"
-    val input = "raw_batch_" + suffix
-    val output = "deduped_batch_" + suffix
-    val sql = BatchSql.generate(config, batch.columns.toSeq, sink, input, output)
+  // Each query has a fixed projection. A schema restart creates a new writer.
+  private[openlakeupsert] final class BatchWriter(config: Config, columns: Seq[String], sink: String)
+      extends Serializable {
+    private val suffix = UUID.randomUUID().toString.replace("-", "")
+    private val input = "raw_batch_" + suffix
+    private val output = "deduped_batch_" + suffix
+    private val sql = BatchSql.generate(config, columns, sink, input, output)
 
-    batch.createTempView(input)
-    try {
-      sqlLog.info(s"Batch $batchId deduplication for $sink\n${sql.dedupe}")
-      spark.sql(sql.dedupe)
+    def upsert(batch: DataFrame, batchId: Long): Unit = {
+      val spark = batch.sparkSession
+      batch.createTempView(input)
       try {
-        sqlLog.info(s"Batch $batchId merge for $sink\n${sql.merge}")
-        spark.sql(sql.merge)
-      } finally spark.catalog.dropTempView(output)
-    } finally spark.catalog.dropTempView(input)
+        sqlLog.info("Batch {} deduplication for {}\n{}", Long.box(batchId), sink, sql.dedupe)
+        spark.sql(sql.dedupe)
+        try {
+          sqlLog.info("Batch {} merge for {}\n{}", Long.box(batchId), sink, sql.merge)
+          spark.sql(sql.merge)
+        } finally spark.catalog.dropTempView(output)
+      } finally spark.catalog.dropTempView(input)
+    }
   }
 }

@@ -39,9 +39,13 @@ Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 
 ### Inspect the SQL for a batch
 
-The Spark driver logs both SQL statements at `INFO` under `openlakeupsert.sql`.
-Each entry includes the batch ID and sink. In `foreachBatch`, Spark registers
-the incoming rows as a temporary view, then executes the logged SQL in order.
+At stream startup, the driver generates both SQL statements from the source
+projection. Each stream gets its own pair of view names. An additive schema
+restart regenerates both statements against the new projection.
+
+In `foreachBatch`, Spark registers the incoming rows as a fresh temporary view
+and runs the same two statements in order. The driver logs each statement at
+`INFO` under `openlakeupsert.sql` with the batch ID and sink.
 
 1. `CREATE TEMPORARY VIEW deduped_batch_… AS …` defines the validation and
    deduplication query. The soft-delete window computes the latest active row
