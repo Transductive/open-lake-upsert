@@ -25,4 +25,4 @@ merge:
   orderBy: [event_seq]
   softDelete:
     column: operation
-    values: [DELETE, D]
+    values: ["DELETE", "D"]

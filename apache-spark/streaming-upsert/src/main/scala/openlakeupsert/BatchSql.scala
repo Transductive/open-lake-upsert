@@ -1,6 +1,7 @@
 package openlakeupsert
 
 import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.types.StructType
 
 /** The two data-processing statements. BatchWriter manages the temporary cache. */
 final case class BatchSql(dedupe: String, merge: String)
@@ -17,11 +18,21 @@ object BatchSql {
   ): BatchSql = {
     config.validate()
     val mapping = SqlValidation.preview(config)
-    build(mapping.resolveSource(config, columns), columns, sink, inputView, outputView, mapping)
+    build(mapping.resolveSource(config, columns), columns, sink, inputView, outputView, mapping, None)
+  }
+
+  def generate(config: Config, schema: StructType, sink: String): BatchSql =
+    generate(config, schema, sink, "raw_batch", "deduped_batch")
+
+  def generate(config: Config, schema: StructType, sink: String, inputView: String, outputView: String): BatchSql = {
+    config.validate()
+    val mapping = SqlValidation.preview(config)
+    val columns = schema.fieldNames.toSeq
+    build(mapping.resolveSource(config, columns), columns, sink, inputView, outputView, mapping, Some(schema))
   }
 
   private[openlakeupsert] def build(config: Config, columns: Seq[String], sink: String,
-      inputView: String, outputView: String, mapping: SqlValidation.Mapping): BatchSql = {
+      inputView: String, outputView: String, mapping: SqlValidation.Mapping, schema: Option[StructType]): BatchSql = {
     val projected = mapping.projected.getOrElse(columns)
     // Keep helper names readable without shadowing a source column.
     var prefix = "__olu_"
@@ -29,9 +40,18 @@ object BatchSql {
     val active = prefix + "latest_active"
     val input = quote(inputView)
     val output = quote(outputView)
+    val deleted = config.merge.softDelete.map { marker =>
+      schema match {
+        case Some(fields) => SoftDeleteSql.predicate(marker, fields(marker.column).dataType)
+        case None =>
+          // The legacy names-only SQL preview has no source types.
+          val values = marker.values.map(value => Literal(value).sql).mkString(", ")
+          s"CAST(${quote(marker.column)} AS STRING) IN ($values)"
+      }
+    }
     val query = config.dedupe.sql match {
-      case Some(sql) => customQuery(config, sql, input, columns, projected, active, prefix + "count")
-      case None => rankedQuery(config, input, columns, active, prefix + "rank")
+      case Some(sql) => customQuery(config, sql, input, columns, projected, active, prefix + "count", deleted)
+      case None => rankedQuery(config, input, columns, active, prefix + "rank", deleted)
     }
     val merge = config.merge.sql match {
       case Some(sql) => sql.replace("{{sink}}", sink).replace("{{batch}}", output)
@@ -60,19 +80,17 @@ object BatchSql {
        |)""".stripMargin
   }
 
-  private def activeRow(marker: SoftDelete, columns: Seq[String]): String = {
-    val values = marker.values.map(value => Literal(value).sql).mkString(", ")
-    val deleted = s"CAST(${quote(marker.column)} AS STRING) IN ($values)"
+  private def activeRow(deleted: String, columns: Seq[String]): String =
     s"CASE WHEN NOT COALESCE($deleted, FALSE) THEN STRUCT(${selectList(columns, "events.")}) END"
-  }
 
-  private def rankedQuery(config: Config, input: String, columns: Seq[String], active: String, rank: String): String = {
+  private def rankedQuery(config: Config, input: String, columns: Seq[String], active: String, rank: String,
+                          deleted: Option[String]): String = {
     val keys = config.merge.primaryKeys.map(quote).mkString(", ")
     val sort = config.orderBy.map(name => s"${quote(name)} DESC NULLS LAST").mkString(", ")
     val window = s"PARTITION BY $keys ORDER BY $sort"
-    val payload = config.merge.softDelete.map { marker =>
+    val payload = deleted.map { predicate =>
       s""",
-         |    FIRST_VALUE(${activeRow(marker, columns)}) IGNORE NULLS
+         |    FIRST_VALUE(${activeRow(predicate, columns)}) IGNORE NULLS
          |      OVER ($window
          |            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS $active""".stripMargin
     }.getOrElse("")
@@ -90,12 +108,12 @@ object BatchSql {
   }
 
   private def customQuery(config: Config, sql: String, input: String, columns: Seq[String],
-                          projected: Seq[String], active: String, count: String): String = {
+                          projected: Seq[String], active: String, count: String, deleted: Option[String]): String = {
     val keys = config.merge.primaryKeys
     if (keys.isEmpty) return sql.replace("{{batch}}", input)
 
     val query = sql.trim.stripSuffix(";").replace("{{batch}}", "checked_input")
-    val payload = config.merge.softDelete.map(marker => s",\n    ${activeRow(marker, projected)} AS $active").getOrElse("")
+    val payload = deleted.map(predicate => s",\n    ${activeRow(predicate, projected)} AS $active").getOrElse("")
     val versionCheck = config.merge.softDelete.map { _ =>
       s"\n  WHEN ${nulls(config.orderBy)} THEN raise_error('Null version after dedupe.sql')"
     }.getOrElse("")

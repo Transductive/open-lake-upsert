@@ -45,6 +45,25 @@ class ConfigSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](Config.parse(yaml, Map.empty))
   }
 
+  test("soft-delete codes preserve the YAML scalar text until the Spark type is known") {
+    val env = Map("ROOT" -> "/tmp", "CODE" -> "001, OFF")
+    def parse(values: String): Config = Config.parse(yaml.replace("[DELETE, D]", values) +
+      "sink: {evolveSchema: true}\ndedupe: {cache: false}\n", env)
+    val job = parse("""[YES, ON, OFF, no, 001, 1.00, true, FALSE, "true", '001', "${CODE}"]""")
+    assertEquals(job.merge.softDelete.get.values,
+      Seq("YES", "ON", "OFF", "no", "001", "1.00", "true", "FALSE", "true", "001", "001, OFF"))
+    assert(job.sink.evolveSchema)
+    assertEquals(job.dedupe.cache, Some(false))
+    assertEquals(parse("\n      - YES\n      - 001\n      - false").merge.softDelete.get.values,
+      Seq("YES", "001", "false"))
+    assertEquals(parse("['null']").merge.softDelete.get.values, Seq("null"))
+    assertEquals(Config.parse(yaml.replace("    values: [DELETE, D]", ""), env).merge.softDelete,
+      Some(SoftDelete("operation", Seq("true"))))
+    Seq("", "null", "~", "[]", "[null]", "[~]", "[' ']").foreach { bad =>
+      intercept[IllegalArgumentException](parse(bad))
+    }
+  }
+
   test("stream restart count defaults to three and accepts zero and environment overrides") {
     def read(value: String): Int = Config.parse(yaml.replace("stream:", "stream:\n  maxRestarts: ${N}"),
       Map("ROOT" -> "/tmp", "N" -> value)).stream.maxRestarts

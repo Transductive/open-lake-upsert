@@ -696,7 +696,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val job = config.copy(merge = Merge(Seq("id"), Seq("event_time", "seq")),
       dedupe = Dedupe(sql = Some("SELECT DISTINCT id, name, event_time, seq FROM {{batch}}")))
     spark.sql(s"CREATE TABLE $target (id INT, name STRING, event_time TIMESTAMP, seq INT) USING iceberg")
-    val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
+    val writer = new SparkUpsert.BatchWriter(job, spark.table(target).schema, target)
     def write(batchId: Long, values: String): Unit = {
       val batch = spark.sql(s"SELECT id, name, event_time, seq FROM VALUES $values AS events(id, name, event_time, seq)")
       writer.upsert(batch, batchId)(currentSink(target))
@@ -933,6 +933,90 @@ class SparkUpsertSuite extends munit.FunSuite {
       Row(3L, null, 3L, true), Row(4L, "Dora", 2L, true)))
   }
 
+  test("unquoted YAML delete codes preserve the latest payload without matching true or 1") {
+    val events = "lake.raw.literal_markers"
+    val target = events + "_streaming_upsert"
+    val job = Config.parse(
+      s"""source: {table: $events}
+         |stream: {checkpoint: '${dir.resolve("literal_markers")}', trigger: availableNow}
+         |merge:
+         |  primaryKeys: [id]
+         |  orderBy: [seq]
+         |  softDelete: {column: op, values: [YES, ON, 001]}
+         |""".stripMargin, Map.empty)
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT, name STRING, op STRING) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 1, 'Alice', 'UPDATE'), (2, 1, 'Bob', 'UPDATE')")
+    drain(job)
+    spark.sql(s"""INSERT INTO $events VALUES
+                 |(1, 2, 'Alicia', 'UPDATE'), (1, 3, NULL, 'YES'), (2, 2, 'Robert', 'true'),
+                 |(3, 1, 'Cam', 'UPDATE'), (3, 2, NULL, 'ON'),
+                 |(4, 1, 'Dee', 'UPDATE'), (4, 2, NULL, '001'),
+                 |(5, 1, 'Eve', 'UPDATE'), (5, 2, 'Eva', '1'), (6, 1, 'Finn', NULL)""".stripMargin)
+    drain(job)
+    assertEquals(spark.table(target).orderBy("id").collect().toList, List(
+      Row(1, 3L, "Alicia", "YES"), Row(2, 2L, "Robert", "true"), Row(3, 2L, "Cam", "ON"),
+      Row(4, 2L, "Dee", "001"), Row(5, 2L, "Eva", "1"), Row(6, 1L, "Finn", null)))
+  }
+
+  test("typed marker predicates handle boolean, numeric and temporal values in generated and custom de-dupe") {
+    for ((name, dataType, values, active, deleted) <- Seq(
+      ("bool", "BOOLEAN", "[TRUE]", "false", "true"),
+      ("inverse", "BOOLEAN", "[false]", "true", "false"),
+      ("number", "INT", "[001]", "0", "1"),
+      ("decimal", "DECIMAL(6,2)", "[1]", "0.00", "1.00"),
+      ("float", "FLOAT", "[1.25]", "0.0", "1.25"),
+      ("date", "DATE", "[2026-01-01]", "DATE '2025-12-31'", "DATE '2026-01-01'"),
+      ("timestamp", "TIMESTAMP", "['2026-01-01 12:00:00']", "NULL", "TIMESTAMP '2026-01-01 12:00:00'")
+    )) {
+      val events = "lake.raw.marker_" + name
+      val target = events + "_streaming_upsert"
+      val job = Config.parse(
+        s"""source: {table: $events}
+           |stream: {checkpoint: '${dir.resolve("marker_" + name)}', trigger: availableNow}
+           |merge:
+           |  primaryKeys: [id]
+           |  orderBy: [seq]
+           |  softDelete: {column: op, values: $values}
+           |""".stripMargin, Map.empty)
+      spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT, name STRING, op $dataType) USING iceberg")
+      val sql = BatchSql.generate(job, spark.table(events).schema, target)
+      assert(sql.dedupe.contains("`op` IN (") && !sql.dedupe.contains("CAST(`op` AS STRING)"), sql.dedupe)
+      spark.sql(s"INSERT INTO $events VALUES (1, 1, 'Alice', $active), (1, 2, NULL, $deleted)")
+      drain(job)
+      assertEquals(spark.table(target).select("seq", "name").head(), Row(2L, "Alice"))
+      spark.sql(s"INSERT INTO $events VALUES (1, 3, NULL, $deleted)")
+      drain(job.copy(dedupe = Dedupe(sql = Some("SELECT id, seq, name, op FROM {{batch}}"))))
+      assertEquals(spark.table(target).select("seq", "name").head(), Row(3L, "Alice"))
+    }
+  }
+
+  test("invalid markers fail on the reflected type before sink DDL or checkpoint creation") {
+    val events = "lake.raw.invalid_markers"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("invalid_markers")
+    spark.sql(s"""CREATE TABLE $events (id INT, seq BIGINT, flag BOOLEAN, code INT, amount DECIMAL(4,2),
+                 |  ratio DOUBLE, day_code DATE, flags ARRAY<BOOLEAN>) USING iceberg""".stripMargin)
+    def job(column: String, values: String*) = config.copy(source = Source(events),
+      stream = Stream(progress.toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete(column, values.toList))))
+    Seq(("flag", "BOOLEAN", "YES"), ("flag", "BOOLEAN", "1"), ("code", "INT", "2147483648"),
+      ("code", "INT", "1.5"), ("amount", "DECIMAL(4,2)", "1.235"), ("amount", "DECIMAL(4,2)", "100"),
+      ("ratio", "DOUBLE", "NaN"), ("ratio", "DOUBLE", "1e400"), ("ratio", "DOUBLE", "9007199254740993"),
+      ("day_code", "DATE", "2026-02-30"), ("flags", "ARRAY", "true")
+    ).foreach { case (column, dataType, bad) =>
+      val error = intercept[IllegalArgumentException](drain(job(column, bad)))
+      Seq("merge.softDelete.values", column, dataType, bad).foreach(part =>
+        assert(error.getMessage.contains(part), error.getMessage))
+      assert(!spark.catalog.tableExists(target) && !Files.exists(progress))
+    }
+    intercept[IllegalArgumentException](drain(job("flag", "true", "invalid")))
+    val changed = job("flag", "true").copy(dedupe = Dedupe(sql = Some(
+      "SELECT id, seq, CAST(flag AS STRING) AS flag FROM {{batch}}")))
+    val error = intercept[IllegalArgumentException](drain(changed))
+    assert(error.getMessage.contains("dedupe.sql") && error.getMessage.contains("flag"), error.getMessage)
+    assert(!spark.catalog.tableExists(target) && !Files.exists(progress))
+  }
+
   test("a soft delete retains the latest eligible payload across micro-batch boundaries") {
     val events = "lake.raw.soft_changes"
     val target = events + "_streaming_upsert"
@@ -995,7 +1079,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val target = "lake.raw.reused_sql"
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("op", Seq("D")))))
     spark.sql(s"CREATE TABLE $target (id INT, name STRING, seq INT, op STRING) USING iceberg")
-    val writer = new SparkUpsert.BatchWriter(job, spark.table(target).columns.toSeq, target)
+    val writer = new SparkUpsert.BatchWriter(job, spark.table(target).schema, target)
 
     def write(batchId: Long, values: String): Unit = {
       val batch = spark.sql(s"SELECT id, name, seq, op FROM VALUES $values AS events(id, name, seq, op)")
@@ -1022,7 +1106,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
     val rows = spark.sql("""SELECT id, seq, deleted FROM VALUES (1, 1, false), (1, 1, true),
                            | (2, 1, true), (2, 2, false), (2, 2, false) AS events(id, seq, deleted)""".stripMargin)
-    val writer = new SparkUpsert.BatchWriter(job, rows.columns.toSeq, target)
+    val writer = new SparkUpsert.BatchWriter(job, rows.schema, target)
     writer.upsert(rows, batchId = 0L)(currentSink(target))
     assertEquals(spark.table(target).select("id", "seq").orderBy("id").collect().toList,
       List(Row(1, 1), Row(2, 2)))
@@ -1034,7 +1118,7 @@ class SparkUpsertSuite extends munit.FunSuite {
     val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
     def rejected(c: Config, values: String, reason: String): Unit = {
       val rows = spark.sql(s"SELECT id, seq, deleted FROM VALUES $values AS src(id, seq, deleted)")
-      val writer = new SparkUpsert.BatchWriter(c, rows.columns.toSeq, target)
+      val writer = new SparkUpsert.BatchWriter(c, rows.schema, target)
       var cause: Throwable = intercept[Exception](writer.upsert(rows, batchId = 0L)(currentSink(target)))
       while (cause.getCause != null) cause = cause.getCause
       assert(cause.getMessage.contains(reason), cause.toString)

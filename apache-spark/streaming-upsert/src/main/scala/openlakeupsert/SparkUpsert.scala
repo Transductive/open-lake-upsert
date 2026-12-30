@@ -47,7 +47,7 @@ object SparkUpsert {
     val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
     val columns = input.columns.toSeq
     val resolved = mapping.resolveSource(config, columns)
-    val writer = new BatchWriter(resolved, columns, sink.sql, mapping)
+    val writer = new BatchWriter(resolved, input.schema, sink.sql, mapping)
     val projected = SqlValidation.checking("dedupe.sql")(writer.projectedSchema(spark, schema))
     val sinkId = IcebergTables.prepare(spark, resolved, source, initial, sink, projected, mapping, target =>
       writer.verify(spark, input.schema, sink, target))
@@ -80,16 +80,16 @@ object SparkUpsert {
   }
 
   // Each query has a fixed projection. A schema restart creates a new writer.
-  private[openlakeupsert] final class BatchWriter(config: Config, columns: Seq[String], sink: String,
+  private[openlakeupsert] final class BatchWriter(config: Config, sourceSchema: StructType, sink: String,
                                                   mapping: SqlValidation.Mapping)
       extends Serializable {
-    def this(config: Config, columns: Seq[String], sink: String) =
-      this(config, columns, sink, SqlValidation.preview(config))
+    def this(config: Config, schema: StructType, sink: String) =
+      this(config, schema, sink, SqlValidation.preview(config))
 
     private val suffix = UUID.randomUUID().toString.replace("-", "")
     private val input = "raw_batch_" + suffix
     private val output = "deduped_batch_" + suffix
-    private val sql = BatchSql.build(config, columns, sink, input, output, mapping)
+    private val sql = BatchSql.build(config, sourceSchema.fieldNames.toSeq, sink, input, output, mapping, Some(sourceSchema))
     private val cacheSql = s"CACHE LAZY TABLE ${MergeSql.quote(output)}"
     private val uncacheSql = s"UNCACHE TABLE IF EXISTS ${MergeSql.quote(output)}"
 
@@ -104,7 +104,14 @@ object SparkUpsert {
           val sameName = spark.sessionState.conf.resolver
           require(fields.length == names.size && fields.zip(names).forall { case (f, n) => sameName(f.name, n) },
             "Specify each output column explicitly and give computed columns an alias")
-          StructType(fields)
+          val projected = StructType(fields)
+          config.merge.softDelete.foreach { marker =>
+            val actual = mapping.resolve(marker.column, projected.fieldNames.toSeq, "dedupe.sql")
+            val expected = sourceSchema(marker.column).dataType
+            require(actual.exists(name => projected(name).dataType == expected),
+              s"dedupe.sql must preserve soft-delete column '${marker.column}' with type ${expected.sql}")
+          }
+          projected
         }
     }
 

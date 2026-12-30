@@ -231,19 +231,23 @@ logger.upsertSql.level = info
 ```
 
 To preview the statements without starting a stream or writing to Iceberg,
-call the same generator with a loaded config, source column names and sink identifier.
+pass the source Spark schema to the generator. This validates soft-delete values
+and produces the same typed comparisons used at startup.
 The preview shows the two data-processing statements. It defaults to the view
 names `raw_batch` and `deduped_batch`.
 
 ```scala
 val sql = openlakeupsert.BatchSql.generate(
   config,
-  Seq("customer_id", "name", "event_time", "event_seq", "is_deleted"),
+  spark.table(config.source.table).schema,
   "lake.raw.customers_streaming_upsert"
 )
 println(sql.dedupe)
 println(sql.merge)
 ```
+
+The earlier overload that accepts only column names still produces a text-based
+preview. It cannot validate the type of a soft-delete marker.
 
 ### Cache the de-duped batch
 
@@ -338,9 +342,26 @@ Alicia at 2 and a delete at 3 in one batch produce `(Alicia, 3, true)`. The
 de-dupe query carries the latest active name and sequence into the MERGE.
 If that active event is older than the sink row, only the marker and sequence change.
 
-`merge.softDelete.values` defaults to `["true"]`. For an operation column, use
-`softDelete: {column: operation, values: [DELETE, D]}`. Values match the marker's
-case-sensitive Spark string representation. A null marker counts as active.
+The driver checks every entry in `merge.softDelete.values` against the source
+column's Spark type before creating or altering a sink or changing the checkpoint.
+It generates a typed SQL comparison once per query. A null marker in the data
+counts as active. A custom `dedupe.sql` must preserve the marker's name and type.
+
+| Source type | Example YAML values | Matching rules |
+| --- | --- | --- |
+| `STRING` | `["YES", "ON", "001"]` | Exact text, including case and leading zeros. Unquoted `YES`, `ON` and `001` preserve the same text. |
+| `BOOLEAN` | `[true]` (default) or `[false]` | Only `true` and `false`, case-insensitive. Quoted forms work too. |
+| Integer | `[1, 9]` | Whole numbers in range. `001` matches the number 1. |
+| Decimal or floating point | `[1.25]` | Finite numbers that fit without rounding to a different code. |
+| Date or timestamp | `["2026-01-01"]` | Spark must be able to cast the value to the column type. |
+| Binary | `["D"]` | Spark converts the text to bytes. |
+
+Use a nonempty list of scalar values. Quote string codes for clarity, especially
+YAML null tokens such as `"null"`. For example, a string operation column can use
+`softDelete: {column: operation, values: ["DELETE", "D"]}`.
+
+If an earlier run misread a code, review affected rows. Correcting the YAML and
+resuming the same checkpoint skips batches that already committed.
 
 The reader skips Iceberg overwrite and delete snapshots by default. Physical changes to
 the upstream table produce no sink action. Set either skip option in `source.options`

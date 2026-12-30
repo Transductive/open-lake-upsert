@@ -4,14 +4,14 @@ import java.nio.file.{Files, Path}
 import java.util.Locale
 import java.util.regex.Matcher
 
-import com.fasterxml.jackson.core.JsonParser
-import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
+import com.fasterxml.jackson.core.{JsonParser, JsonToken}
+import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
-import com.fasterxml.jackson.databind.node.{ArrayNode, ObjectNode, TextNode}
+import com.fasterxml.jackson.databind.util.TokenBuffer
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 
-import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 case class Source(table: String, options: Map[String, String] = Map.empty)
 case class Stream(
@@ -100,7 +100,8 @@ case class Config(
     }
     merge.softDelete.foreach { marker =>
       require(nonBlank(marker.column), "merge.softDelete.column is required")
-      require(marker.values.nonEmpty && marker.values.forall(nonBlank), "Provide soft delete values")
+      require(marker.values != null && marker.values.nonEmpty && marker.values.forall(nonBlank),
+        "merge.softDelete.values requires at least one value and no null or blank entries")
       require(!merge.primaryKeys.contains(marker.column), "The soft delete marker cannot be a primary key")
       require(orderBy.nonEmpty && !merge.primaryKeys.contains(orderBy.head) && !orderBy.contains(marker.column),
         "Soft deletes require a sequence number or event timestamp as the leading ordering column")
@@ -126,26 +127,32 @@ object Config {
   def load(path: Path): Config = parse(Files.readString(path), sys.env)
 
   def parse(yaml: String, env: Map[String, String]): Config = {
-    // Expand parsed strings so environment values cannot change the YAML structure.
-    def expand(node: JsonNode): JsonNode = node match {
-      case obj: ObjectNode =>
-        obj.propertyStream().iterator().asScala.foreach(entry => entry.setValue(expand(entry.getValue)))
-        obj
-      case arr: ArrayNode =>
-        (0 until arr.size()).foreach(i => arr.set(i, expand(arr.get(i))))
-        arr
-      case str: TextNode =>
-        TextNode.valueOf(variable.replaceAllIn(str.asText(), m => {
-          val name = m.group(1)
-          val value = env.getOrElse(name, throw new IllegalArgumentException(s"Missing environment variable $name"))
-          Matcher.quoteReplacement(value)
-        }))
-      case _ => node
-    }
+    // Substitute only scalar text so environment values cannot change YAML structure.
+    def expand(text: String): String = variable.replaceAllIn(text, m => {
+      val name = m.group(1)
+      val value = env.getOrElse(name, throw new IllegalArgumentException(s"Missing environment variable $name"))
+      Matcher.quoteReplacement(value)
+    })
 
-    val root = mapper.readTree(yaml)
-    require(root != null && root.isObject, "Expected a YAML mapping")
-    val config = mapper.treeToValue(expand(root), classOf[Config])
+    val config = Using.Manager { use =>
+      val parser = use(mapper.getFactory.createParser(yaml))
+      val tokens = use(new TokenBuffer(parser))
+      val markerPath = "/merge/softDelete/values"
+      while (parser.nextToken() != null) {
+        val token = parser.currentToken()
+        val context = parser.getParsingContext
+        // The Scala module would otherwise apply the default [true] to an explicit null.
+        require(token != JsonToken.VALUE_NULL || context.pathAsPointer().toString != markerPath,
+          "merge.softDelete.values must be a list. Omit it to use [true]")
+        // YAML still exposes the original text here, before YES becomes true or 001 becomes 1.
+        val marker = context.inArray && context.getParent.pathAsPointer().toString == markerPath
+        if (token == JsonToken.VALUE_STRING || (marker && token.isScalarValue && token != JsonToken.VALUE_NULL))
+          tokens.writeString(expand(parser.getText))
+        else tokens.copyCurrentEvent(parser)
+      }
+      require(tokens.firstToken() == JsonToken.START_OBJECT, "Expected a YAML mapping")
+      mapper.readValue(use(tokens.asParser()), classOf[Config])
+    }.get
     config.validate()
     config
   }
