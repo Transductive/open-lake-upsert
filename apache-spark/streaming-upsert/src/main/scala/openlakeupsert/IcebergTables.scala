@@ -5,7 +5,7 @@ import org.apache.iceberg.exceptions.AlreadyExistsException
 import org.apache.iceberg.spark.{Spark3Util, SparkSchemaUtil}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, TimestampNTZType, TimestampType}
 
 import scala.jdk.CollectionConverters._
 
@@ -28,11 +28,22 @@ private[openlakeupsert] object IcebergTables {
 
     val fields = SparkSchemaUtil.convert(schema)
     val merge = config.merge
-    val referenced = merge.primaryKeys ++ merge.orderBy ++ config.dedupe.orderBy ++ merge.softDelete.map(_.column)
+    val referenced = merge.primaryKeys ++ config.orderBy ++ merge.softDelete.map(_.column)
     val unknown = referenced.distinct.filterNot(fields.fieldNames.contains)
     require(unknown.isEmpty, s"Unknown columns in ${source.sql}: ${unknown.mkString(", ")}")
+    if (merge.softDelete.isDefined) {
+      val leading = fields(config.orderBy.head)
+      leading.dataType match {
+        case ByteType | ShortType | IntegerType | LongType | TimestampType | TimestampNTZType => ()
+        case decimal: DecimalType if decimal.scale == 0 => ()
+        case _ => throw new IllegalArgumentException(
+          s"Soft deletes require an integer sequence or event timestamp, got ${leading.name}: ${leading.dataType}")
+      }
+    }
 
+    val checkpoint = new Checkpoint(config.stream, spark.sparkContext.hadoopConfiguration)
     if (!spark.catalog.tableExists(sink.sql)) {
+      checkpoint.beforeCreate(sink.sql)
       config.sink.createSql match {
         case Some(ddl) =>
           spark.sql(ddl.replace("{{sink}}", sink.sql).replace("{{source}}", source.sql))
@@ -62,6 +73,7 @@ private[openlakeupsert] object IcebergTables {
     val missing = required.filterNot(existing.fieldNames.contains)
     require(missing.isEmpty || config.sink.evolveSchema,
       s"Missing columns in ${sink.sql}: ${missing.mkString(", ")}. Enable sink.evolveSchema or supply a custom merge")
+    checkpoint.bind(sink.sql, target.uuid())
     if (config.sink.evolveSchema && additions.nonEmpty) {
       val update = target.updateSchema()
       additions.foreach(field => update.addColumn(null, field.name(), field.`type`(), field.doc()))

@@ -2,9 +2,9 @@ package openlakeupsert
 
 import java.util.UUID
 import org.apache.iceberg.spark.Spark3Util
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, lit, raise_error, row_number, when}
+import org.apache.spark.sql.functions.{coalesce, col, count, first, lead, lit, raise_error, row_number, struct, when}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, Trigger}
 
 object SparkUpsert {
@@ -34,6 +34,7 @@ object SparkUpsert {
 
   def start(spark: SparkSession, config: Config): StreamingQuery = {
     config.validate()
+    SqlValidation.validate(spark, config)
     val source = IcebergTables.resolve(spark, config.source.table)
     val table = Spark3Util.loadIcebergTable(spark, source.sql)
     table.refresh()
@@ -70,37 +71,71 @@ object SparkUpsert {
     finally rows.sparkSession.catalog.dropTempView(name)
   }
 
-  private def deduplicate(batch: DataFrame, config: Config): DataFrame = {
-    if (!config.dedupe.enabled) return batch
+  private def field(name: String): Column = col(MergeSql.quote(name))
+
+  private def requireValues(rows: DataFrame, names: Seq[String], message: String): DataFrame = {
+    if (names.isEmpty) return rows
+    val missing = names.map(name => field(name).isNull).reduce(_ || _)
+    rows.filter(when(missing, raise_error(lit(message))).otherwise(lit(true)))
+  }
+
+  private def activeRow(rows: DataFrame, marker: SoftDelete): Column = {
+    val deleted = field(marker.column).cast("string").isin(marker.values: _*)
+    when(!coalesce(deleted, lit(false)), struct(rows.columns.toSeq.map(field): _*))
+  }
+
+  private def deduplicate(batch: DataFrame, config: Config, active: String): DataFrame = {
+    val merge = config.merge
+    val keyed = requireValues(batch, merge.primaryKeys, "Null primary key in upsert batch")
+    val rows = if (merge.softDelete.isDefined)
+      requireValues(keyed, config.orderBy, "Null soft-delete sequence or event time")
+    else keyed
+
+    val byKey = Window.partitionBy(merge.primaryKeys.map(field): _*)
+    val rank = "_rank_" + UUID.randomUUID().toString.replace("-", "")
     config.dedupe.sql match {
       case Some(sql) =>
-        withView(batch)(name => batch.sparkSession.sql(sql.replace("{{batch}}", name)))
-      case None if config.dedupeOrder.nonEmpty =>
-        val keys = config.merge.primaryKeys.map(name => col(MergeSql.quote(name)))
-        val order = config.dedupeOrder.map(name => col(MergeSql.quote(name)).desc_nulls_last)
-        val window = Window.partitionBy(keys: _*).orderBy(order: _*)
-        val rank = "_rank_" + UUID.randomUUID().toString.replace("-", "")
-        batch.withColumn(rank, row_number().over(window)).filter(col(rank) === 1).drop(rank)
-      case None => batch
+        val result = withView(rows)(name => rows.sparkSession.sql(sql.replace("{{batch}}", name)))
+        if (merge.primaryKeys.isEmpty) return result
+        val checked = requireValues(result, merge.primaryKeys, "Null primary key after dedupe.sql")
+          .withColumn(rank, count(lit(1)).over(byKey))
+          .filter(when(col(rank) > 1, raise_error(lit("dedupe.sql returned multiple rows per key"))).otherwise(lit(true)))
+          .drop(rank)
+        merge.softDelete match {
+          case Some(marker) =>
+            requireValues(checked, config.orderBy, "Null version after dedupe.sql")
+              .withColumn(active, activeRow(checked, marker))
+          case None => checked
+        }
+      case None =>
+        val order = config.orderBy.map(field)
+        val window = byKey.orderBy(order.map(_.desc_nulls_last): _*)
+        val ranked = rows.withColumn(rank, row_number().over(window))
+        merge.softDelete match {
+          case None => ranked.filter(col(rank) === 1).drop(rank)
+          case Some(marker) =>
+            // Compute the last active payload before filtering out the other versions.
+            val fullKey = window.rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing)
+            val version = struct(order: _*)
+            val next = rank + "_next"
+            ranked.withColumn(active, first(activeRow(rows, marker), ignoreNulls = true).over(fullKey))
+              .withColumn(next, lead(version, 1).over(window))
+              .filter(when(version === col(next), raise_error(lit("Duplicate soft-delete version. Add a tie-breaker")))
+                .otherwise(col(rank) === 1))
+              .drop(rank, next)
+        }
     }
   }
 
   private[openlakeupsert] def upsert(batch: DataFrame, config: Config, sink: String): Unit = {
-    val keys = config.merge.primaryKeys
-    val checked = if (keys.isEmpty) batch else {
-      val hasNull = keys.map(name => col(MergeSql.quote(name)).isNull).reduce(_ || _)
-      batch.filter(when(hasNull, raise_error(lit("Null primary key in upsert batch"))).otherwise(lit(true)))
-    }
-    val rows = deduplicate(checked, config)
+    val active = "_active_" + UUID.randomUUID().toString.replace("-", "")
+    val rows = deduplicate(batch, config, active)
     withView(rows) { view =>
-      val spark = batch.sparkSession
-      config.merge.sql match {
-        case Some(sql) =>
-          spark.sql(sql.replace("{{sink}}", sink).replace("{{batch}}", view))
-        case None =>
-          val (sql, args) = MergeSql.generate(config.merge, batch.columns.toSeq, sink, view)
-          spark.sql(sql, args)
+      val sql = config.merge.sql match {
+        case Some(custom) => custom.replace("{{sink}}", sink).replace("{{batch}}", view)
+        case None => MergeSql.generate(config, batch.columns.toSeq, sink, view, active)
       }
+      batch.sparkSession.sql(sql)
     }
   }
 }

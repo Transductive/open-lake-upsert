@@ -30,7 +30,7 @@ class ConfigSuite extends munit.FunSuite {
     val config = Config.parse(yaml, Map("ROOT" -> "s3://bucket/$a: b"))
     assertEquals(config.stream.checkpoint, "s3://bucket/$a: b/test")
     assertEquals(config.merge.softDelete, Some(SoftDelete("operation", Seq("DELETE", "D"))))
-    assertEquals(config.dedupeOrder, Seq("event_time", "seq"))
+    assertEquals(config.orderBy, Seq("event_time", "seq"))
     assertEquals(config.sink, Sink())
     assertEquals(config.engine, "spark")
     intercept[IllegalArgumentException](Config.parse(yaml, Map.empty))
@@ -43,5 +43,26 @@ class ConfigSuite extends munit.FunSuite {
     intercept[IllegalArgumentException] {
       Config.parse(yaml + "dedupe: {orderBy: [seq], sql: 'SELECT * FROM {{batch}}'}\n", env)
     }
+  }
+
+  test("deduplication is mandatory and uses one ordering for both steps") {
+    val job = Config(Source("lake.raw.events"), Stream("/tmp/job"), Merge(Seq("id")))
+    intercept[IllegalArgumentException](job.validate())
+    val ordered = job.copy(dedupe = Dedupe(orderBy = Seq("seq")))
+    ordered.validate()
+    assertEquals(ordered.orderBy, Seq("seq"))
+    val same = ordered.copy(merge = job.merge.copy(orderBy = Seq("seq")))
+    same.validate()
+    intercept[IllegalArgumentException](same.copy(dedupe = Dedupe(enabled = false)).validate())
+    intercept[IllegalArgumentException](same.copy(dedupe = Dedupe(orderBy = Seq("time"))).validate())
+    intercept[IllegalArgumentException](job.copy(dedupe = Dedupe(orderBy = Seq("id"))).validate())
+  }
+
+  test("an explicit ordering is required for soft deletes even with custom dedupe SQL") {
+    val merge = Merge(Seq("id"), softDelete = Some(SoftDelete("deleted")))
+    val job = Config(Source("lake.raw.events"), Stream("/tmp/job"), merge,
+      dedupe = Dedupe(sql = Some("SELECT * FROM {{batch}}")))
+    intercept[IllegalArgumentException](job.validate())
+    job.copy(merge = merge.copy(orderBy = Seq("seq"))).validate()
   }
 }

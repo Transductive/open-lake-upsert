@@ -12,7 +12,11 @@ import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import scala.jdk.CollectionConverters._
 
 case class Source(table: String, options: Map[String, String] = Map.empty)
-case class Stream(checkpoint: String, trigger: String = "1 minute")
+case class Stream(
+    checkpoint: String,
+    trigger: String = "1 minute",
+    dropCheckpointWhenSinkRecreated: Boolean = false
+)
 case class Sink(
     table: Option[String] = None,
     createSql: Option[String] = None,
@@ -39,8 +43,8 @@ case class Config(
     spark: Map[String, String] = Map.empty,
     engine: String = "spark"
 ) {
-  def dedupeOrder: Seq[String] =
-    if (dedupe.orderBy.nonEmpty) dedupe.orderBy else merge.orderBy
+  def orderBy: Seq[String] =
+    if (merge.orderBy.nonEmpty) merge.orderBy else dedupe.orderBy
 
   def validate(): Unit = {
     def nonBlank(value: String): Boolean = value != null && value.trim.nonEmpty
@@ -57,16 +61,22 @@ case class Config(
     columns("merge.primaryKeys", merge.primaryKeys)
     columns("merge.orderBy", merge.orderBy)
     columns("dedupe.orderBy", dedupe.orderBy)
+    require(dedupe.enabled, "Upserts require deduplication. Remove dedupe.enabled: false")
+    require(merge.orderBy.isEmpty || dedupe.orderBy.isEmpty || merge.orderBy == dedupe.orderBy,
+      "dedupe.orderBy and merge.orderBy must match in the same order")
     require(dedupe.sql.isEmpty || dedupe.orderBy.isEmpty, "Choose dedupe.orderBy or dedupe.sql")
-    require(dedupe.enabled || (dedupe.sql.isEmpty && dedupe.orderBy.isEmpty),
-      "Remove dedupe.sql and dedupe.orderBy when dedupe is disabled")
-    if (dedupe.enabled && dedupe.sql.isEmpty && dedupeOrder.nonEmpty) {
+    if (dedupe.sql.isEmpty) {
+      require(orderBy.nonEmpty, "Provide merge.orderBy, dedupe.orderBy or dedupe.sql for every upsert")
       require(merge.primaryKeys.nonEmpty, "Window deduplication requires merge.primaryKeys")
+      require(orderBy.exists(name => !merge.primaryKeys.contains(name)),
+        "Ordering by primary keys alone cannot distinguish events for a key")
     }
     merge.softDelete.foreach { marker =>
       require(nonBlank(marker.column), "merge.softDelete.column is required")
       require(marker.values.nonEmpty && marker.values.forall(nonBlank), "Provide soft delete values")
       require(!merge.primaryKeys.contains(marker.column), "The soft delete marker cannot be a primary key")
+      require(orderBy.nonEmpty && !merge.primaryKeys.contains(orderBy.head) && !orderBy.contains(marker.column),
+        "Soft deletes require a sequence number or event timestamp as the leading ordering column")
     }
     merge.sql.foreach { sql =>
       require(merge.softDelete.isEmpty && merge.orderBy.isEmpty,

@@ -49,6 +49,98 @@ class SparkUpsertSuite extends munit.FunSuite {
     assert(error.getMessage.contains("bad_key"))
     assert(!spark.catalog.tableExists("lake.raw.invalid"))
     intercept[IllegalArgumentException](SparkUpsert.start(spark, config.copy(sink = Sink(Some(source)))))
+    val invalidVersion = invalid.copy(merge = config.merge.copy(orderBy = Seq("name")))
+    val typeError = intercept[IllegalArgumentException](SparkUpsert.start(spark, invalidVersion))
+    assert(typeError.getMessage.contains("integer sequence or event timestamp"))
+  }
+
+  test("reject non-MERGE statements and misdirected MERGEs before creating a sink or checkpoint") {
+    val target = "lake.raw.unsafe_sql"
+    val progress = dir.resolve("unsafe_sql")
+    val statements = Seq(
+      "SELECT * FROM {{batch}} UNION ALL SELECT * FROM {{sink}}",
+      "MERGE INTO other t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * -- {{sink}}",
+      "MERGE INTO {{sink}} t USING other s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * -- {{batch}}",
+      "WITH x AS (SELECT * FROM {{batch}}) MERGE INTO {{sink}} t USING other s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
+    )
+    statements.foreach { sql =>
+      val job = config.copy(stream = Stream(progress.toString, "availableNow"), sink = Sink(Some(target)),
+        dedupe = Dedupe(sql = Some("SELECT DISTINCT * FROM {{batch}}")), merge = Merge(sql = Some(sql)))
+      val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+      assert(error.getMessage.contains("merge.sql"))
+    }
+    assert(!spark.catalog.tableExists(target))
+    assert(!Files.exists(progress))
+    val valid = "WITH x AS (SELECT * FROM {{batch}}) MERGE INTO {{sink}} t USING x s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
+    SqlValidation.validate(spark, config.copy(merge = Merge(sql = Some(valid))))
+  }
+
+  test("a missing or replaced sink needs explicit checkpoint recovery, then resumes normally") {
+    val events = "lake.raw.recovery"
+    val target = events + "_streaming_upsert"
+    val progress = dir.resolve("recovery")
+    val job = config.copy(source = Source(events), stream = Stream(progress.toString, "availableNow"),
+      merge = Merge(Seq("id")), dedupe = Dedupe(orderBy = Seq("seq")))
+    val replay = job.copy(stream = job.stream.copy(dropCheckpointWhenSinkRecreated = true))
+    spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 2), (1, 3)")
+    drain(job)
+    val metadata = Files.readString(progress.resolve("metadata"))
+    spark.sql(s"DROP TABLE $target")
+    spark.sql(s"INSERT INTO $events VALUES (2, 1)")
+    val error = intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+    assert(error.getMessage.contains("dropCheckpointWhenSinkRecreated"))
+    assert(!spark.catalog.tableExists(target))
+    assertEquals(Files.readString(progress.resolve("metadata")), metadata)
+    drain(replay)
+    val fresh = Files.readString(progress.resolve("metadata"))
+    assert(fresh != metadata)
+    val archived = scala.util.Using.resource(Files.list(dir)) { paths =>
+      paths.filter(_.getFileName.toString.startsWith("recovery.previous-")).findFirst().get()
+    }
+    assertEquals(Files.readString(archived.resolve("metadata")), metadata)
+    spark.sql(s"INSERT INTO $events VALUES (1, 1)")
+    drain(replay)
+    assertEquals(Files.readString(progress.resolve("metadata")), fresh)
+    assertEquals(spark.table(target).orderBy("id").collect().toList, List(Row(1, 3L), Row(2, 1L)))
+    spark.sql(s"DROP TABLE $target")
+    spark.sql(s"CREATE TABLE $target (id INT, seq BIGINT) USING iceberg")
+    intercept[IllegalArgumentException](SparkUpsert.start(spark, job))
+    drain(replay)
+    assertEquals(spark.table(target).orderBy("id").collect().toList, List(Row(1, 3L), Row(2, 1L)))
+  }
+
+  test("a soft delete retains the latest eligible payload across micro-batch boundaries") {
+    val events = "lake.raw.soft_changes"
+    val target = events + "_streaming_upsert"
+    val job = config.copy(source = Source(events), stream = Stream(dir.resolve("payload").toString, "availableNow"),
+      merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("op", Seq("D", "DELETE")))))
+    spark.sql(s"CREATE TABLE $events (id INT, name STRING, seq BIGINT, op STRING) USING iceberg")
+    spark.sql(s"INSERT INTO $events VALUES (1, 'Alice', 1, 'I'), (2, 'Alicia', 2, 'U')")
+    drain(job)
+    spark.sql(s"""INSERT INTO $events VALUES (1, 'Alicia', 2, 'U'), (1, NULL, 3, 'D'),
+                 |(2, 'old', 1, 'U'), (2, NULL, 3, 'D'), (3, 'Alicia', 2, 'I'), (3, NULL, 3, 'DELETE')""".stripMargin)
+    drain(job)
+    assertEquals(spark.table(target).orderBy("id").collect().toList,
+      List(Row(1, "Alicia", 3L, "D"), Row(2, "Alicia", 3L, "D"), Row(3, "Alicia", 3L, "DELETE")))
+  }
+
+  test("reject null or ambiguous soft-delete versions and duplicate custom results before writing") {
+    val target = "lake.raw.invalid_rows"
+    spark.sql(s"CREATE TABLE $target (id INT, seq INT, deleted BOOLEAN) USING iceberg")
+    val job = config.copy(merge = Merge(Seq("id"), Seq("seq"), Some(SoftDelete("deleted"))))
+    def rejected(c: Config, values: String, reason: String): Unit = {
+      val rows = spark.sql(s"SELECT * FROM VALUES $values AS src(id, seq, deleted)")
+      var cause: Throwable = intercept[Exception](SparkUpsert.upsert(rows, c, target))
+      while (cause.getCause != null) cause = cause.getCause
+      assert(cause.getMessage.contains(reason), cause.toString)
+      spark.catalog.refreshTable(target)
+      assertEquals(spark.table(target).count(), 0L)
+    }
+    rejected(job, "(1, CAST(NULL AS INT), true)", "Null soft-delete sequence")
+    rejected(job, "(1, 1, false), (1, 1, true)", "Duplicate soft-delete version")
+    val custom = job.copy(dedupe = Dedupe(sql = Some("SELECT * FROM {{batch}}")))
+    rejected(custom, "(1, 1, false), (1, 2, true)", "multiple rows per key")
   }
 
   test("deduplicate, keep soft deletes, ignore late and equal versions, then reactivate") {

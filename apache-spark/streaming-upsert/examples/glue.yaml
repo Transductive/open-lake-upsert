@@ -9,6 +9,7 @@ source:
   table: lake.raw.customer_events
 stream:
   checkpoint: ${CHECKPOINT_LOCATION}
+  dropCheckpointWhenSinkRecreated: false
   trigger: 1 minute
 sink:
   table: lake.curated.customers

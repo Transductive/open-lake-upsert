@@ -1,7 +1,7 @@
 # open-lake-upsert
 
 Apply appended Iceberg events to a current-state Iceberg table with Spark Structured Streaming.
-Each micro-batch can select a winner per key before executing one `MERGE INTO`.
+Each micro-batch selects one winner per key before executing a single `MERGE INTO`.
 The Spark backend uses Scala 2.13, Spark 4.1.4 and Iceberg 1.12.0.
 
 Spark and DuckDB are independent sbt subprojects. Each builds its own JAR and
@@ -22,6 +22,7 @@ source:
   table: lake.raw.customers
 stream:
   checkpoint: ${CHECKPOINT_LOCATION}
+  dropCheckpointWhenSinkRecreated: false
   trigger: 1 minute
 merge:
   primaryKeys: [customer_id]
@@ -36,9 +37,26 @@ The new table starts empty and unpartitioned. The stream populates it from appen
 Use [REST](apache-spark/streaming-upsert/examples/rest.yaml) or
 [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) for a complete catalog configuration.
 
+### Recovering a missing or replaced sink
+
+Spark checkpoints track source progress. Reusing old offsets with an empty table would
+skip earlier events. The job records the destination's Iceberg UUID in the checkpoint.
+If the sink is missing or its UUID changes, startup logs a warning and stops by default.
+Older checkpoints acquire a UUID on their first start against an existing sink.
+
+To rebuild, set `stream.dropCheckpointWhenSinkRecreated: true`. The job moves the
+dedicated checkpoint directory to `<checkpoint>.previous-<uuid>` and starts fresh at
+the original path. It replays the append snapshots available under the configured
+source options. Ensure the source still retains the required history. Subsequent
+starts against the same sink resume normally.
+
 ### Soft deletes
 
-The marker must already exist in the source. For example, with `orderBy: [event_seq]`,
+The marker must already exist in the source. Provide a monotonically increasing
+integer sequence or event timestamp per key as the first ordering column.
+Use additional columns to break ties. The built-in window rejects null version fields
+and duplicate ordering tuples for the same key in a batch. The merge ignores events
+older than or equal to the stored version. For example, with `orderBy: [event_seq]`,
 successive micro-batches for one customer produce these results.
 
 | Appended row | Stored name | Stored sequence | Stored is_deleted |
@@ -48,8 +66,10 @@ successive micro-batches for one customer produce these results.
 | Late update, 11, false | Alice | 12 | true |
 | Alicia, 13, false | Alicia | 13 | false |
 
-A matched soft delete updates only the marker and ordering columns. A first event that
-already carries a deletion marker inserts the supplied row, preserving its version.
+When a delete wins, the built-in window also retains the latest active payload in
+that batch. If the active row is newer than the stored version, its payload is applied
+alongside the winning delete marker and version. Otherwise the existing payload stays.
+A delete with no prior state or active event inserts the supplied row, preserving its version.
 An active event replaces all source fields when its version wins. Consumers can select
 active rows with `WHERE is_deleted IS NOT TRUE`.
 
@@ -116,22 +136,25 @@ Spark submit configuration. For S3 checkpoints, use a cluster with the S3A conne
   accepts a processing interval (default `1 minute`) or `availableNow` for a bounded run.
 - `merge.primaryKeys` takes one or more top-level column names, with the source spelling.
   Null keys fail the batch. Only the keys participate in the match.
-- `merge.orderBy` defines a strict, lexicographic comparison on matched rows. A later
-  timestamp wins, then a higher sequence breaks ties. Equal versions keep the stored row.
-  Without ordering, matched rows update in arrival order.
-- Deduplication uses `row_number()` over each key in descending order, nulls last.
-  By default it uses `merge.orderBy`. Set `dedupe.orderBy` to choose different columns
-  or `dedupe.enabled: false` to bypass the window. Use a deterministic tie-breaker.
-  With no ordering or dedupe SQL, supply at most one event per key per batch.
+- Every upsert requires a deduplication strategy. Specify ordering columns for the
+  built-in window or provide `dedupe.sql`. Setting `dedupe.enabled: false` fails validation.
+- `merge.orderBy` drives both the descending `row_number()` window and the generated
+  MERGE's strict lexicographic comparison. For `[event_time, event_seq]`, a later
+  timestamp wins, then a higher sequence breaks ties. `dedupe.orderBy` is an alias
+  for the built-in window. If both lists are set, they must be identical.
 - `sink.table` overrides the destination. `sink.createSql` overrides creation for a
   missing sink. It accepts `{{sink}}` and `{{source}}` as table references.
 - `sink.evolveSchema: true` adds missing top-level columns as optional fields.
   The CLI restarts from the same checkpoint when new columns appear during streaming.
   Spark logs the interrupted batch before retrying with the updated schema.
   Other schema changes require review. Automatic evolution defaults to off.
-- [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml) can replace either step. `dedupe.sql` reads
-  `{{batch}}` as the raw batch and returns the rows to merge. The generated merge
-  expects the original column names. In `merge.sql`, `{{batch}}` is the result of
-  deduplication and `{{sink}}` is the destination. Custom merges define their own
-  match, ordering and deletion rules. Keys are optional for custom SQL unless the
-  built-in window needs them. Use trusted SQL that is safe to replay after a retry.
+- [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml) can replace either step.
+  `dedupe.sql` must query `{{batch}}` and return at most one row per key. The job checks
+  this when keys are configured. A custom query owns the winner selection and payload
+  projection. For a generated merge, preserve source column names and use
+  `merge.orderBy` to guard against late events across batches.
+- Spark parses custom SQL before creating the sink or starting the stream.
+  `merge.sql` must be one `MERGE INTO {{sink}}` using the deduplicated `{{batch}}`.
+  The statement owns ordering and deletion rules. Use `dedupe.orderBy` with configured
+  keys for the built-in window. When both steps use SQL, the queries can define
+  their own keys. Use trusted, replay-safe SQL.
