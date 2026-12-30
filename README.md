@@ -110,6 +110,21 @@ This checks SQL and schema compatibility. Row values, uniqueness after custom
 de-duplication and the behavior of custom conditions still depend on the data.
 See the [complete custom SQL example](apache-spark/streaming-upsert/examples/custom.yaml).
 
+### How MERGE verification works
+
+`BatchWriter.verify` binds the stream schema to an empty DataFrame and runs the
+same temporary view definition used in `foreachBatch`. The resulting view exposes
+the de-dupe query's output columns. For example, if the query renames `seq` to
+`latest`, a reference to `s.seq` in the MERGE fails at startup.
+
+`SqlValidation.analyzeMerge` parses the MERGE with Spark's SQL parser. For an
+existing sink, Spark resolves the table through its catalog. Before a CREATE
+or ADD COLUMNS, a schema-only Spark DataSource V2 table represents the proposed
+sink so Spark can check row-level assignments. Analysis stops at Catalyst's
+`analyzed` plan. Only `foreachBatch` executes the MERGE.
+
+### Set the write order
+
 For either creation path, setting `sink.sortOrder` adds a separate Spark command
 after creation.
 
@@ -254,6 +269,31 @@ Spark must be able to read the YAML file on the driver. Use `--files` to distrib
 it in cluster mode. `${NAME}` expands inside YAML values using the driver's environment.
 Supply catalog, authentication and filesystem settings through the `spark` map or
 Spark submit configuration. For S3 checkpoints, use a cluster with the S3A connector.
+
+## Restart on added columns
+
+```yaml
+stream:
+  checkpoint: ${CHECKPOINT_LOCATION}
+  maxRestarts: 3
+sink:
+  evolveSchema: true
+```
+
+Spark fixes the input projection when a stream starts. If the source gains
+top-level columns, the pipeline's own validation stops the batch before MERGE
+so the checkpoint cannot advance with a stale projection. With evolution enabled,
+`RetryableCondition.ColumnsAdded` is the only condition that authorizes a restart.
+The CLI uses `SparkUpsert.run` to reopen the query on the same Spark session and
+checkpoint, refresh the schema, regenerate both SQL statements, and apply a
+verified `ALTER TABLE ... ADD COLUMNS`. The interrupted batch is replayed.
+
+`stream.maxRestarts` defaults to 3 retries after the initial start. Zero disables
+automatic restarts. A completed micro-batch restores the full budget. Idle
+triggers and simply starting a query do not reset it. Exhaustion propagates
+the original Spark failure. Startup failures, incompatible changes and other
+query errors stop immediately. `SparkUpsert.start` still starts one query for
+callers that manage its lifecycle themselves.
 
 ## Pipeline settings
 

@@ -290,7 +290,7 @@ class SparkUpsertSuite extends munit.FunSuite {
         sortOrder = Seq("seq DESC")), merge = Merge(Seq("id"), sql = Some(
         "MERGE INTO {{sink}} t USING {{batch}} s ON t.id = s.id WHEN MATCHED THEN UPDATE SET seq = s.seq")),
       dedupe = Dedupe(orderBy = Seq("seq")))
-    val schema = Spark3Util.loadIcebergTable(spark, source).schema()
+    val schema = spark.table(source).schema
     var checks = 0
     IcebergTables.prepare(spark, job, IcebergTables.resolve(spark, source), schema,
       IcebergTables.resolve(spark, target), _ => {
@@ -523,13 +523,14 @@ class SparkUpsertSuite extends munit.FunSuite {
     assertEquals(spark.table(events + "_streaming_upsert").collect().toList, List(Row(1, 2L, "east")))
   }
 
-  test("the CLI reopens a running stream on additive schema changes before committing the batch") {
+  test("committed progress resets a one-restart budget between two source additions") {
     val events = "lake.raw.live_events"
     val target = events + "_streaming_upsert"
     spark.sql(s"CREATE TABLE $events (id INT, seq BIGINT) USING iceberg")
     spark.sql(s"INSERT INTO $events VALUES (1, 1)")
     val job = config.copy(source = Source(events), merge = Merge(Seq("id"), Seq("seq")),
-      sink = Sink(evolveSchema = true), stream = Stream(dir.resolve("live").toString, "500 milliseconds"))
+      sink = Sink(evolveSchema = true),
+      stream = Stream(dir.resolve("live").toString, "500 milliseconds", maxRestarts = 1))
 
     val worker = new FutureTask[Unit](() => SparkUpsert.run(spark, job))
     val thread = new Thread(worker, "stream-test")
@@ -551,9 +552,15 @@ class SparkUpsertSuite extends munit.FunSuite {
 
     try {
       awaitState(Row(1, 1L))
+      val checkpoint = dir.resolve("live").resolve("metadata")
+      val original = Files.readString(checkpoint)
       spark.sql(s"ALTER TABLE $events ADD COLUMN region STRING")
       spark.sql(s"INSERT INTO $events VALUES (1, 2, 'west')")
       awaitState(Row(1, 2L, "west"))
+      spark.sql(s"ALTER TABLE $events ADD COLUMNS (`post code` STRING, country STRING)")
+      spark.sql(s"INSERT INTO $events VALUES (1, 3, 'west', '97035', 'US')")
+      awaitState(Row(1, 3L, "west", "97035", "US"))
+      assertEquals(Files.readString(checkpoint), original)
     } finally {
       spark.streams.active.foreach(_.stop())
       worker.get(15, TimeUnit.SECONDS)

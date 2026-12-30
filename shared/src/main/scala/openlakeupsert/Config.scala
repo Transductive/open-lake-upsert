@@ -16,7 +16,8 @@ case class Source(table: String, options: Map[String, String] = Map.empty)
 case class Stream(
     checkpoint: String,
     trigger: String = "1 minute",
-    dropCheckpointWhenSinkRecreated: Boolean = false
+    dropCheckpointWhenSinkRecreated: Boolean = false,
+    maxRestarts: Int = 3
 )
 case class Sink(
     table: Option[String] = None,
@@ -65,6 +66,7 @@ case class Config(
     require(source != null && nonBlank(source.table), "source.table is required")
     require(stream != null && nonBlank(stream.checkpoint), "stream.checkpoint is required")
     require(nonBlank(stream.trigger), "stream.trigger must be a duration or availableNow")
+    require(stream.maxRestarts >= 0, "stream.maxRestarts must be non-negative")
     require(merge != null, "merge is required")
     require(merge.primaryKeys.nonEmpty || merge.sql.isDefined, "Provide merge.primaryKeys or merge.sql")
     require(sink.table.forall(nonBlank), "sink.table must be non-empty")

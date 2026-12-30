@@ -1,52 +1,35 @@
 package openlakeupsert
 
 import java.util.UUID
-import org.apache.iceberg.Table
-import org.apache.iceberg.spark.Spark3Util
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, Trigger}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.slf4j.LoggerFactory
 
 object SparkUpsert {
   private val sqlLog = LoggerFactory.getLogger("openlakeupsert.sql")
-
-  private class ColumnsAdded extends IllegalStateException(
-    "Source columns added. Restart the stream from its checkpoint to refresh the projection")
 
   private val defaults = Map(
     "streaming-skip-overwrite-snapshots" -> "true",
     "streaming-skip-delete-snapshots" -> "true"
   )
 
-  def run(spark: SparkSession, config: Config): Unit = {
-    var restart = true
-    while (restart) {
-      restart = false
-      try start(spark, config).awaitTermination()
-      catch {
-        case failure: StreamingQueryException if config.sink.evolveSchema =>
-          var cause: Throwable = failure
-          while (cause.getCause != null) cause = cause.getCause
-          if (!cause.isInstanceOf[ColumnsAdded]) throw failure
-          spark.catalog.refreshTable(config.source.table)
-          restart = true
-      }
-    }
-  }
+  def run(spark: SparkSession, config: Config): Unit =
+    PipelineRunner.run(config.stream.maxRestarts)(start(spark, config))
 
   def start(spark: SparkSession, config: Config): StreamingQuery = {
     config.validate()
     SqlValidation.validate(spark, config)
     val source = IcebergTables.resolve(spark, config.source.table)
-    val table = Spark3Util.loadIcebergTable(spark, source.sql)
-    table.refresh()
-    val schema = table.schema()
+    val initial = IcebergTables.refresh(spark, source)
+    val schema = initial.schema
     val trigger = config.stream.trigger match {
       case "availableNow" => Trigger.AvailableNow()
       case interval => Trigger.ProcessingTime(interval)
     }
     val input = spark.readStream.options(defaults ++ config.source.options).table(source.sql)
+    require(DataType.equalsIgnoreNullability(input.schema, schema),
+      "Stream projection differs from the refreshed source schema")
     val sink = config.sink.table.map(IcebergTables.resolve(spark, _)).getOrElse(source.defaultSink)
     val writer = new BatchWriter(config, input.columns.toSeq, sink.sql)
     IcebergTables.prepare(spark, config, source, schema, sink, target =>
@@ -57,17 +40,24 @@ object SparkUpsert {
       .option("checkpointLocation", config.stream.checkpoint)
       .foreachBatch { (batch: DataFrame, batchId: Long) =>
         // The stream projection is fixed at analysis time. Never checkpoint a stale projection.
-        table.refresh()
-        val current = table.schema()
-        if (!current.sameSchema(schema)) {
-          if (current.columns().size() > schema.columns().size() && current.columns().containsAll(schema.columns())) {
-            throw new ColumnsAdded
-          }
-          throw new IllegalStateException("Source schema changed beyond top-level additions. Review the sink mapping")
-        }
+        val current = IcebergTables.refresh(batch.sparkSession, source)
+        require(initial.uuid == current.uuid, s"Source ${source.sql} was replaced during streaming")
+        validateProjection(schema, current.schema, config.sink.evolveSchema)
         writer.upsert(batch, batchId)
       }
       .start()
+  }
+
+  private[openlakeupsert] def validateProjection(expected: StructType, current: StructType, evolve: Boolean): Unit = {
+    if (expected != current) {
+      val added = current.fieldNames.diff(expected.fieldNames)
+      if (added.isEmpty || !expected.forall(current.contains)) {
+        throw new IllegalStateException("Source schema changed beyond top-level additions. Review the sink mapping")
+      }
+      if (!evolve) throw new IllegalStateException(
+        s"Source columns added (${added.mkString(", ")}). Enable sink.evolveSchema or update the sink before restarting")
+      throw new RetryableCondition.ColumnsAdded(added.toSeq)
+    }
   }
 
   // Each query has a fixed projection. A schema restart creates a new writer.
@@ -78,7 +68,7 @@ object SparkUpsert {
     private val output = "deduped_batch_" + suffix
     private val sql = BatchSql.generate(config, columns, sink, input, output)
 
-    def verify(spark: SparkSession, schema: StructType, ref: TableRef, target: Table): Unit = {
+    def verify(spark: SparkSession, schema: StructType, ref: TableRef, target: Option[StructType]): Unit = {
       val empty = spark.createDataFrame(java.util.Collections.emptyList[org.apache.spark.sql.Row](), schema)
       withDeduped(empty) {
         SqlValidation.analyzeMerge(spark, sql.merge, ref, target)

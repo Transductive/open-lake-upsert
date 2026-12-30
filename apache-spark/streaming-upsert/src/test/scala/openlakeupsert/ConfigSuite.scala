@@ -45,6 +45,15 @@ class ConfigSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](Config.parse(yaml, Map.empty))
   }
 
+  test("stream restart count defaults to three and accepts zero and environment overrides") {
+    def read(value: String): Int = Config.parse(yaml.replace("stream:", "stream:\n  maxRestarts: ${N}"),
+      Map("ROOT" -> "/tmp", "N" -> value)).stream.maxRestarts
+    assertEquals(Config.parse(yaml, Map("ROOT" -> "/tmp")).stream.maxRestarts, 3)
+    assertEquals(read("0"), 0)
+    assertEquals(read("7"), 7)
+    intercept[IllegalArgumentException](read("-1"))
+  }
+
   test("sink merge modes support Iceberg names, abbreviations and environment variables") {
     def read(value: String): Sink =
       Config.parse(yaml + "sink: {mergeMode: '${MODE}'}\n", Map("ROOT" -> "/tmp", "MODE" -> value)).sink
