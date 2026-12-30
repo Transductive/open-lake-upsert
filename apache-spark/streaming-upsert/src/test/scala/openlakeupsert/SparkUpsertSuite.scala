@@ -1,7 +1,11 @@
 package openlakeupsert
 
+import java.io.{DataInputStream, DataOutputStream, EOFException, IOException}
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, FutureTask, TimeUnit}
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.apache.iceberg.TableUtil
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.iceberg.types.Types
@@ -12,8 +16,18 @@ import org.apache.logging.log4j.core.config.Property
 import org.apache.spark.sql.{Row, SparkSession, SparkSessionExtensions, SparkSessionExtensionsProvider}
 import org.apache.spark.sql.catalyst.plans.logical.CreateTable
 import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.streaming.checkpointing.FileContextBasedCheckpointFileManager
 import org.apache.spark.sql.util.QueryExecutionListener
 import scala.concurrent.duration._
+import scala.util.Using
+
+class InterruptedCheckpointManager(path: Path, conf: Configuration)
+    extends FileContextBasedCheckpointFileManager(path, conf) {
+  override def renameTempFile(temp: Path, dest: Path, overwrite: Boolean): Unit = {
+    require(dest.getName == "_open_lake_upsert_sink" && !overwrite)
+    throw new IOException("Interrupted before publishing the sink UUID")
+  }
+}
 
 object TestSessionExtension {
   val calls = new java.util.concurrent.atomic.AtomicInteger
@@ -599,6 +613,48 @@ class SparkUpsertSuite extends munit.FunSuite {
     spark.sql(s"DROP TABLE $target")
     refused(switched, "Source UUID")
     assert(!spark.catalog.tableExists(target))
+  }
+
+  test("an interrupted sink UUID write leaves no binding and can be retried in the original format") {
+    val progress = dir.resolve("interrupted-binding")
+    val binding = progress.resolve("_open_lake_upsert_sink")
+    val hadoop = new Configuration(spark.sparkContext.hadoopConfiguration)
+    val initial = IcebergTables.refresh(spark, IcebergTables.resolve(spark, source))
+    def checkpoint = new Checkpoint(Stream(progress.toString), hadoop, initial, config.merge.primaryKeys)
+    val uuid = UUID.randomUUID()
+    val setting = "spark.sql.streaming.checkpointFileManagerClass"
+    hadoop.set(setting, classOf[InterruptedCheckpointManager].getName)
+    val failure = intercept[IOException](checkpoint.bind(sink, uuid))
+    assert(failure.getMessage.contains("Interrupted before publishing"), failure.getMessage)
+    assert(!Files.exists(binding))
+
+    hadoop.unset(setting)
+    checkpoint.bind(sink, uuid)
+    val saved = Using.resource(new DataInputStream(Files.newInputStream(binding)))(_.readUTF())
+    assertEquals(saved, uuid.toString)
+    checkpoint.bind(sink, uuid)
+  }
+
+  test("corrupt checkpoint files stop startup before automatic recovery or sink creation") {
+    val progress = Files.createDirectory(dir.resolve("damaged-binding"))
+    val binding = progress.resolve("_open_lake_upsert_sink")
+    val target = "lake.raw.damaged_binding_state"
+    val job = config.copy(sink = Sink(Some(target)), stream = Stream(progress.toString, "availableNow",
+      dropCheckpointWhenSinkRecreated = true))
+    def refused(file: java.nio.file.Path): Throwable = {
+      val failure = intercept[IllegalStateException](SparkUpsert.start(spark, job))
+      assert(failure.getMessage.contains(file.getFileName.toString), failure.getMessage)
+      assert(failure.getMessage.contains("fresh checkpoint"), failure.getMessage)
+      assert(Files.exists(file))
+      assert(!spark.catalog.tableExists(target))
+      failure.getCause
+    }
+    Files.createFile(binding)
+    assert(refused(binding).isInstanceOf[EOFException])
+    Using.resource(new DataOutputStream(Files.newOutputStream(binding)))(_.writeUTF("invalid"))
+    assert(refused(binding).isInstanceOf[IllegalArgumentException])
+    val sourceFile = Files.writeString(progress.resolve("_open_lake_upsert_source.json"), "{")
+    assert(refused(sourceFile) != null)
   }
 
   test("a legacy checkpoint adopts the source and detects offline renames on subsequent starts") {

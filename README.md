@@ -260,6 +260,13 @@ was offline. Additions of top-level fields require `sink.evolveSchema: true`.
 After verifying the sink, the job saves the updated schema for the next start.
 These checks use catalog metadata and checkpoint files, with no table scan.
 
+Spark writes each checkpoint marker atomically. Startup ignores hidden temporary
+files left by an interrupted write. If `_open_lake_upsert_source.json` or
+`_open_lake_upsert_sink` is unreadable, startup stops even with automatic sink
+recovery enabled. Check storage access first. For a damaged marker, restore the
+checkpoint from backup or use a fresh checkpoint after confirming that the
+source retains enough history for replay.
+
 When upgrading an older checkpoint, first start with its original source and
 keys. The job warns that it cannot verify earlier input changes, keeps the
 offsets and records the current input after verification.
@@ -403,9 +410,15 @@ progress. Replaying the same batch ID or opening a query cannot reset the budget
 Exhaustion propagates the original Spark failure. Startup failures, incompatible
 changes and other query errors stop immediately.
 
-For `trigger: availableNow`, `SparkUpsert.run(spark, config)` refreshes the
-sink in the calling Spark session after successful completion. A new
-`spark.table(...)` read then sees the committed rows. `SparkUpsert.start`
+With `trigger: availableNow`, each Spark query sets its own input cutoff when
+it starts. An automatic restart sets a new cutoff, so the same job can process
+rows appended after the original query began. For example, if six rows were
+available at launch and a seventh arrives before a schema restart, the restarted
+query can pick up the seventh row. Without a restart, the next run picks it up.
+
+After a successful `availableNow` run, `SparkUpsert.run(spark, config)` refreshes
+the sink in the calling Spark session. A new `spark.table(...)` read then sees
+the committed rows. `SparkUpsert.start`
 returns a single asynchronous query. Callers managing that query can use
 `spark.catalog.refreshTable(...)` after awaiting termination.
 

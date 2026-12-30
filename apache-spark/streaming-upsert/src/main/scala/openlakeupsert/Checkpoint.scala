@@ -1,5 +1,6 @@
 package openlakeupsert
 
+import java.io.{DataInputStream, DataOutputStream}
 import java.util.UUID
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.conf.Configuration
@@ -22,9 +23,31 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
   private val offsets = new Path(path, "offsets")
   private val commits = new Path(path, "commits")
 
+  private def readMarker[A](file: Path)(decode: DataInputStream => A): A =
+    try Using.resource(fs.open(file))(decode)
+    catch {
+      case NonFatal(e) => throw new IllegalStateException(
+        s"Cannot read checkpoint file $file. Check storage access. If damaged, restore the checkpoint " +
+          "from a backup or use a fresh checkpoint to replay available source data.", e)
+    }
+
+  private def sinkUuid(): Option[UUID] = Option.when(fs.exists(binding)) {
+    readMarker(binding) { in =>
+      val text = in.readUTF()
+      val uuid = UUID.fromString(text)
+      require(uuid.toString.equalsIgnoreCase(text) && in.read() == -1, "Invalid sink UUID encoding")
+      uuid
+    }
+  }
+
   private val json = new ObjectMapper()
   private lazy val previous = Option.when(fs.exists(sourceFile)) {
-    Using.resource(fs.open(sourceFile))(in => json.readTree(in))
+    readMarker(sourceFile) { in =>
+      val saved = json.readTree(in)
+      require(saved.required("sourceUuid").isTextual && saved.required("primaryKeys").isArray,
+        "Invalid source UUID or primary keys")
+      saved -> SchemaParser.fromJson(saved.required("schema").toString)
+    }
   }
   private lazy val current = {
     val node = json.createObjectNode()
@@ -36,13 +59,12 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
   }
 
   def checkSource(evolve: Boolean): Unit = previous match {
-    case Some(saved) =>
-      require(fs.exists(binding), s"Missing sink UUID for checkpoint $path")
+    case Some((saved, priorSchema)) =>
+      require(fs.exists(binding), s"Missing sink UUID at $binding. Restore the checkpoint or use a fresh checkpoint to replay")
       require(saved.required("sourceUuid") == current.get("sourceUuid"),
         s"Source UUID changed for checkpoint $path. Review the source and use a fresh checkpoint if switching tables")
       require(saved.required("primaryKeys") == current.get("primaryKeys"),
         s"Primary keys changed for checkpoint $path. Review the sink and use a fresh checkpoint if changing keys")
-      val priorSchema = SchemaParser.fromJson(saved.required("schema").toString)
       val added = IcebergTables.addedColumns(priorSchema, source.icebergSchema)
       require(added.isEmpty || evolve,
         s"Source columns added (${added.mkString(", ")}). Enable sink.evolveSchema to resume $path")
@@ -53,13 +75,18 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
 
   def recordSource(): Unit = {
     // Recovery may have archived the entire previous checkpoint since checkSource.
-    if (previous.contains(current) && fs.exists(sourceFile)) return
+    if (previous.exists(_._1 == current) && fs.exists(sourceFile)) return
     val bytes = json.writeValueAsBytes(current)
+    writeAtomic(sourceFile, overwrite = true)(_.write(bytes))
+  }
+
+  private def writeAtomic(file: Path, overwrite: Boolean)(write: DataOutputStream => Unit): Unit = {
     val manager = CheckpointFileManager.create(path, hadoop)
     try {
-      val out = manager.createAtomic(sourceFile, overwriteIfPossible = true)
+      manager.mkdirs(path)
+      val out = manager.createAtomic(file, overwriteIfPossible = overwrite)
       try {
-        out.write(bytes)
+        write(out)
         out.close()
       } catch {
         case NonFatal(e) =>
@@ -70,19 +97,19 @@ private[openlakeupsert] class Checkpoint(stream: Stream, hadoop: Configuration,
   }
 
   def beforeCreate(sink: String): Unit = {
-    if (fs.exists(binding) || fs.exists(metadata) || fs.exists(offsets) || fs.exists(commits)) {
+    if (sinkUuid().isDefined || fs.exists(metadata) || fs.exists(offsets) || fs.exists(commits)) {
       reset(s"Sink $sink is missing")
     }
   }
 
   def bind(sink: String, uuid: UUID): Unit = {
-    if (fs.exists(binding)) {
-      val previous = Using.resource(fs.open(binding))(_.readUTF())
-      if (previous == uuid.toString) return
-      reset(s"Sink $sink has a different Iceberg table UUID")
+    sinkUuid() match {
+      case Some(previous) if previous == uuid => return
+      case Some(_) => reset(s"Sink $sink has a different Iceberg table UUID")
+      case None => ()
     }
-    // Existing checkpoints from older versions acquire their binding on the first upgrade.
-    Using.resource(fs.create(binding, false))(_.writeUTF(uuid.toString))
+    // Keep the original writeUTF format and never overwrite a competing writer's UUID.
+    writeAtomic(binding, overwrite = false)(_.writeUTF(uuid.toString))
   }
 
   private def reset(reason: String): Unit = {
