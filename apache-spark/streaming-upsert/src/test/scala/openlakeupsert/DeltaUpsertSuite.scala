@@ -28,6 +28,16 @@ class DeltaUpsertSuite extends munit.FunSuite {
     spark.sql(s"""CREATE TABLE $source (id INT, seq INT, name STRING)
                  |USING delta TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')""".stripMargin)
 
+  test("Delta reporting without the plugin fails before sink DDL or checkpoint changes") {
+    val config = job("missing_plugin").copy(lakecursor = Lakecursor(enabled = true, endpoint = "http://localhost"))
+    create(config.source.table)
+    val error = intercept[IllegalArgumentException](SparkUpsert.run(spark, config))
+    assert(error.getMessage.contains("--jars open-lake-upsert-delta-lakecursor.jar"))
+    assert(error.getMessage.contains("--target delta-lakecursor"))
+    assert(!spark.catalog.tableExists(config.source.table + "_streaming_upsert"))
+    assert(!Files.exists(dir.resolve("missing_plugin")))
+  }
+
   test("bootstrap, then mirror updates, deletes, key moves and reinserts by Delta commit") {
     val config = job("customers")
     val source = config.source.table

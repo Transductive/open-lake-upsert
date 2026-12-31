@@ -10,7 +10,8 @@ private[openlakeupsert] object DeltaTables extends SparkTables {
   override val provider = "delta"
   override val readOptions = Map("readChangeFeed" -> "true")
 
-  final class TableState(val uuid: UUID, val schema: StructType, val changeFeed: Boolean) extends TableSnapshot {
+  final class TableState(val uuid: UUID, val schema: StructType, val changeFeed: Boolean,
+                         val location: String) extends TableSnapshot {
     override val provider = DeltaTables.provider
     override val cacheByDefault = true
     override def validateSource(source: TableRef): Unit =
@@ -33,7 +34,8 @@ private[openlakeupsert] object DeltaTables extends SparkTables {
     val enabled = properties.exists { case (key, value) =>
       key.equalsIgnoreCase("delta.enableChangeDataFeed") && value.equalsIgnoreCase("true")
     }
-    new TableState(UUID.fromString(detail.getAs[String]("id")), spark.table(ref.sql).schema, enabled)
+    new TableState(UUID.fromString(detail.getAs[String]("id")), spark.table(ref.sql).schema, enabled,
+      detail.getAs[String]("location"))
   }
 
   override protected def validateCreate(sink: TableRef, create: CreateTable): Unit =

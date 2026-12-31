@@ -2,7 +2,11 @@
 !LICENSE
 !build.sbt
 !project/build.properties
+!project/LakecursorBuild.scala
 !duckdb/microbatch-upsert/build.sbt
+!apache-spark/delta-lakecursor-plugin/build.sbt
+!apache-spark/delta-lakecursor-plugin/src/main/scala/**/*.scala
+!apache-spark/delta-lakecursor-plugin/src/main/resources/META-INF/services/openlakeupsert.ReportingPlugin
 !apache-spark/lakecursor-plugin/build.sbt
 !apache-spark/lakecursor-plugin/src/main/scala/**/*.scala
 !apache-spark/lakecursor-plugin/src/main/resources/META-INF/services/openlakeupsert.ReportingPlugin

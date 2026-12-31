@@ -7,6 +7,7 @@ test ! -w "$SPARK_HOME/native/libzstd-jni.so"
 test ! -w "$SPARK_HOME/native/libsnappyjava.so"
 test -r "$SPARK_HOME/open-lake-upsert.jar"
 test -r "$SPARK_HOME/open-lake-upsert.LICENSE"
+test ! -e "$SPARK_HOME/open-lake-upsert-delta-lakecursor.jar"
 plugin="$SPARK_HOME/open-lake-upsert-lakecursor.jar"
 submit_args=()
 if [[ -z ${LAKECURSOR_ENDPOINT:-} ]]; then

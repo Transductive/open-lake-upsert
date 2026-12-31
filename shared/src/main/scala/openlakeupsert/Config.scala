@@ -85,7 +85,6 @@ case class Config(
     require(format == "iceberg" || isDelta, "format must be iceberg or delta")
     if (isDelta) {
       require(engine == "spark", "Delta requires the Spark engine")
-      require(!lakecursor.enabled, "The Lakecursor plugin only supports Iceberg sources")
       require(sink.mergeMode.isEmpty && sink.formatVersion.isEmpty && sink.sortOrder.isEmpty,
         "sink.mergeMode, sink.formatVersion and sink.sortOrder are Iceberg-only settings")
       require(merge.softDelete.isEmpty, "Delta mirrors physical changes through Change Data Feed. Omit merge.softDelete")

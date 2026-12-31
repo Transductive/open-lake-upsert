@@ -1,5 +1,5 @@
 name := "open-lake-upsert"
-version := "0.0.2"
+version := "0.0.3"
 scalaVersion := "2.13.17"
 
 Compile / packageBin / mappings += (baseDirectory.value.getParentFile.getParentFile / "LICENSE") -> "META-INF/LICENSE"

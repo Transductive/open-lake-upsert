@@ -79,15 +79,16 @@ durable checkpoint for each stream.
 | Component | Status | Build from the repository root |
 | --- | --- | --- |
 | [Spark streaming upsert](apache-spark/streaming-upsert/) | Runs on [Basis](docs/spark.md#run-spark-on-basis) or [spark-submit](docs/spark.md#run-spark) | `sbt streamingUpsert/package` |
-| [Lakecursor reporting](apache-spark/lakecursor-plugin/) | [Optional plugin](docs/spark.md#optional-lakecursor-reporting) for Iceberg streaming progress and lag | `sbt lakecursorPlugin/package` |
+| [Lakecursor for Iceberg](apache-spark/lakecursor-plugin/) | [Optional snapshot progress and lag](docs/spark.md#optional-lakecursor-reporting) | `sbt lakecursorPlugin/package` |
+| [Lakecursor for Delta](apache-spark/delta-lakecursor-plugin/) | [Optional CDF commit progress and lag](docs/delta.md#optional-lakecursor-reporting) | `sbt deltaLakecursorPlugin/package` |
 | [DuckDB micro-batch upsert](duckdb/microbatch-upsert/) | Experimental scaffold. Validates YAML only. | `sbt microbatchUpsert/package` |
 
 With JDK 17 or 21 and sbt, run `sbt test package` to build both engines.
-The default build skips the Lakecursor SDK. Run `sbt lakecursorPlugin/test`
-to test the plugin separately.
+The default build skips the Lakecursor SDK. Run `sbt lakecursorPlugin/test` or
+`sbt deltaLakecursorPlugin/test` to test the adapters separately.
 
 ## License
 
-[Apache License 2.0](LICENSE). The optional plugin bundles the
-[Lakecursor reader](https://github.com/Transductive/lakecursor/tree/v0.0.3)
+[Apache License 2.0](LICENSE). Each optional plugin bundles its matching
+[Lakecursor reader](https://github.com/Transductive/lakecursor/tree/v0.0.4)
 with its own MIT license and notice.

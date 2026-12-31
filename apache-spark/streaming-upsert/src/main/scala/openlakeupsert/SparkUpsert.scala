@@ -45,7 +45,7 @@ object SparkUpsert {
     require(DataType.equalsIgnoreNullability(payload, schema),
       "Stream projection differs from the refreshed source schema")
     val sink = config.sink.table.map(backend.resolve(spark, _)).getOrElse(source.defaultSink)
-    val reporting = Reporting.prepare(config, source, sink)
+    val reporting = Reporting.prepare(config, source, sink, initial)
     val columns = schema.fieldNames.toSeq
     val resolved = mapping.resolveSource(config, columns)
     val writer = new BatchWriter(resolved, input.schema, sink.sql, mapping)

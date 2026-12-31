@@ -7,7 +7,8 @@ class ConfigSuite extends munit.FunSuite {
     def read(name: String): Config =
       Config.parse(java.nio.file.Files.readString(java.nio.file.Paths.get(s"examples/$name.yaml")), env)
     val delta = read("delta")
-    assert(delta.isDelta && delta.orderBy.isEmpty)
+    assert(delta.isDelta && delta.orderBy.isEmpty && !delta.lakecursor.enabled)
+    delta.copy(lakecursor = Lakecursor(enabled = true, endpoint = "http://localhost")).validate()
     assertEquals(delta.merge.primaryKeys, Seq("customer_id"))
     val rest = read("rest")
     assertEquals(rest.format, "iceberg")
@@ -40,7 +41,7 @@ class ConfigSuite extends munit.FunSuite {
       config.copy(merge = Merge()),
       config.copy(merge = Merge(Seq("id"), Seq("sequence"))),
       config.copy(merge = Merge(Seq("id"), softDelete = Some(SoftDelete("deleted")))),
-      config.copy(lakecursor = Lakecursor(enabled = true, endpoint = "http://localhost"))
+      config.copy(lakecursor = Lakecursor(enabled = true))
     ).foreach(bad => intercept[IllegalArgumentException](bad.validate()))
     val preview = BatchSql.generate(config, Seq("id", "name"), "curated.events")
     assert(preview.dedupe.contains("`_commit_version` DESC"))
