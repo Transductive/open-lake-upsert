@@ -1,0 +1,32 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: sbt
+    directories:
+      - /
+      - /apache-spark/streaming-upsert
+      - /apache-spark/lakecursor-plugin
+      - /duckdb/microbatch-upsert
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      scala-dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /apache-spark/streaming-upsert
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      base-images:
+        patterns: ["*"]
