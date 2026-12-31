@@ -27,19 +27,30 @@ jobs:
       - name: Build Spark and DuckDB without Lakecursor
         run: |
           sbt -batch test package
+          test ! -d target/lakecursor
           test ! -d apache-spark/lakecursor-plugin/target/lakecursor
+          test ! -d apache-spark/delta-lakecursor-plugin/target/lakecursor
           jar tf apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-*.jar > "$RUNNER_TEMP/core-jar"
-          if grep -E '^(io/transductive/lakecursor/|openlakeupsert/LakecursorPlugin|META-INF/services/openlakeupsert.ReportingPlugin)' "$RUNNER_TEMP/core-jar"; then
+          if grep -E '^(io/transductive/lakecursor/|openlakeupsert/(Delta)?LakecursorPlugin|META-INF/services/openlakeupsert.ReportingPlugin)' "$RUNNER_TEMP/core-jar"; then
             echo "Unexpected Lakecursor SDK or plugin in the core JAR" >&2
             exit 1
           fi
-      - name: Test and package the optional plugin
-        run: sbt -batch lakecursorPlugin/test lakecursorPlugin/package
+      - name: Test and package the optional reporting plugins
+        run: |
+          sbt -batch lakecursorPlugin/test lakecursorPlugin/package deltaLakecursorPlugin/test deltaLakecursorPlugin/package
+          jar tf apache-spark/lakecursor-plugin/target/open-lake-upsert-lakecursor.jar > "$RUNNER_TEMP/iceberg-jar"
+          jar tf apache-spark/delta-lakecursor-plugin/target/open-lake-upsert-delta-lakecursor.jar > "$RUNNER_TEMP/delta-jar"
+          if grep -F 'LakecursorDeltaSpark.class' "$RUNNER_TEMP/iceberg-jar" || grep -F 'LakecursorSpark.class' "$RUNNER_TEMP/delta-jar"; then
+            echo "Unexpected Lakecursor reader in the other format's plugin" >&2
+            exit 1
+          fi
 
   images:
     name: Basis images and Iceberg checkpoint recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      LAKECURSOR_IMAGE: ghcr.io/transductive/lakecursor:v0.0.4@sha256:f518515e104560feb2ff79b4826b601c4208eb192828990734f91fae190a1e15
     defaults:
       run:
         working-directory: apache-spark/streaming-upsert
@@ -58,7 +69,7 @@ jobs:
         run: |
           docker build --target lakecursor -f Dockerfile -t open-lake-upsert:ci-lakecursor ../..
           server=$(docker run --rm -d --network none --hostname localhost -e LAKECURSOR_DATABASE_URL=memory \
-            ghcr.io/transductive/lakecursor:v0.0.3@sha256:5e52601dea03c1c96d838862f5cb8477db23234954e1d281d101a0d5488bd48b)
+            "$LAKECURSOR_IMAGE")
           trap 'docker stop "$server"' EXIT
           docker run --rm --network "container:$server" --read-only \
             --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
@@ -71,3 +82,12 @@ jobs:
             --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
             -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=17 \
             open-lake-upsert:ci-delta bash /tests/delta-smoke.sh
+      - name: Verify Delta reporting on and off with one checkpoint
+        run: |
+          docker build --target delta-lakecursor -f Dockerfile -t open-lake-upsert:ci-delta-lakecursor ../..
+          server=$(docker run --rm -d --network none --hostname localhost -e LAKECURSOR_DATABASE_URL=memory "$LAKECURSOR_IMAGE")
+          trap 'docker stop "$server"' EXIT
+          docker run --rm --network "container:$server" --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            -v "$PWD/tests:/tests:ro" -e LAKECURSOR_ENDPOINT=http://127.0.0.1:7878 \
+            open-lake-upsert:ci-delta-lakecursor bash /tests/delta-smoke.sh

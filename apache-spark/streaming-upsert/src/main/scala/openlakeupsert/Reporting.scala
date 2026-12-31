@@ -12,20 +12,30 @@ import scala.util.control.NonFatal
 /** Validate settings before sink DDL. Attach the listener only when the query is ready. */
 private[openlakeupsert] trait ReportingPlugin {
   def name: String
-  def prepare(config: Config, source: TableRef, sink: TableRef): Reporting
+  def prepare(settings: Lakecursor, queryName: String, source: String): Reporting
 }
 
 private[openlakeupsert] object Reporting {
-  def prepare(config: Config, source: TableRef, sink: TableRef): Option[Reporting] =
+  def prepare(config: Config, source: TableRef, sink: TableRef, initial: TableSnapshot): Option[Reporting] =
     Option.when(config.lakecursor.enabled) {
       // Spark exposes --jars through the driver's thread context class loader.
       val plugins = ServiceLoader.load(classOf[ReportingPlugin]).iterator().asScala
-      val plugin = plugins.find(_.name == "lakecursor").getOrElse {
+      val plugin = plugins.find(_.name == s"lakecursor-${config.format}").getOrElse {
+        val target = if (config.isDelta) "delta-lakecursor" else "lakecursor"
         throw new IllegalArgumentException(
-          "lakecursor.enabled requires the Lakecursor plugin. Add --jars open-lake-upsert-lakecursor.jar " +
-            "to spark-submit or build the Docker image with --target lakecursor.")
+          s"lakecursor.enabled requires the ${config.format} plugin. Add --jars open-lake-upsert-$target.jar " +
+            s"to spark-submit or build the Docker image with --target $target.")
       }
-      plugin.prepare(config, source, sink)
+      val lc = config.lakecursor
+      val queryName = lc.queryName.getOrElse(sink.parts.mkString("."))
+      initial match {
+        // The Delta listener resolves the log by path. Keep the native catalog stream
+        // and let the SDK identify its dataset by UUID unless the user gave an alias.
+        case delta: DeltaTables.TableState => plugin.prepare(lc, queryName, delta.location)
+        case _ =>
+          val settings = lc.copy(dataset = lc.dataset.orElse(Some(source.parts.mkString("."))))
+          plugin.prepare(settings, queryName, source.sql)
+      }
     }
 }
 

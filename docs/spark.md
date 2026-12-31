@@ -45,7 +45,8 @@ Lakecursor. Omit `lakecursor` or set `enabled: false` to skip plugin discovery,
 listener registration and reporting environment variables, even if the plugin
 is installed.
 
-To install the plugin, choose one of these options from the repository root.
+For [Delta reporting](delta.md#optional-lakecursor-reporting), use the separate
+Delta adapter. For Iceberg, choose one of these options from the repository root.
 
 - **Docker** — build the [Lakecursor image](#run-spark-on-basis). Its default
   command supplies the plugin to Spark.
@@ -90,8 +91,8 @@ Each automatic restart creates a new reporting run with the same consumer name.
 For HTTP basic authentication, set `LAKECURSOR_BASIC_USER` and
 `LAKECURSOR_BASIC_PASSWORD_FILE` (or `LAKECURSOR_BASIC_PASSWORD`) in the driver
 environment. Keep credentials out of the endpoint URL. For a forward proxy,
-set `LAKECURSOR_PROXY_URL`. For gRPC, add `lakecursor-grpc-0.0.3.jar` from
-the [same SDK release](https://github.com/Transductive/lakecursor/releases/tag/v0.0.3).
+set `LAKECURSOR_PROXY_URL`. For gRPC, add `lakecursor-grpc-0.0.4.jar` from
+the [same SDK release](https://github.com/Transductive/lakecursor/releases/tag/v0.0.4).
 
 ### Type checks before sink DDL
 
@@ -512,7 +513,8 @@ includes the [shared YAML configuration model and parser](../shared/).
 | --- | --- | --- |
 | `streamingUpsert` | [apache-spark/streaming-upsert](../apache-spark/streaming-upsert/) | `openlakeupsert.Main` |
 | `microbatchUpsert` | [duckdb/microbatch-upsert](../duckdb/microbatch-upsert/) | `openlakeupsert.DuckDbUpsert` |
-| `lakecursorPlugin` (optional) | [apache-spark/lakecursor-plugin](../apache-spark/lakecursor-plugin/) | Spark reporting plugin |
+| `lakecursorPlugin` (optional) | [apache-spark/lakecursor-plugin](../apache-spark/lakecursor-plugin/) | Iceberg reporting plugin |
+| `deltaLakecursorPlugin` (optional) | [apache-spark/delta-lakecursor-plugin](../apache-spark/delta-lakecursor-plugin/) | Delta reporting plugin |
 
 The DuckDB scaffold accepts `engine: duckdb`, validates the configuration and exits
 with an experimental backend message. Micro-batch execution is pending.
@@ -528,18 +530,17 @@ sbt microbatchUpsert/package
 You can also run `sbt package` in either engine directory to build just that
 engine's JAR under `target/scala-2.13/`.
 
-The optional plugin has a separate build and test suite. Run these from the root.
+Run each optional plugin's tests and packaging from the repository root.
 
 ```sh
 sbt lakecursorPlugin/test lakecursorPlugin/package
+sbt deltaLakecursorPlugin/test deltaLakecursorPlugin/package
 ```
 
-Only the plugin build downloads and verifies the SHA-256 digest of the
-[Lakecursor v0.0.3 SDK](https://github.com/Transductive/lakecursor/releases/tag/v0.0.3)
-and uses `tar` to extract `lakecursor-spark-iceberg-4.1_2.13-0.0.3.jar`.
-The plugin JAR bundles the [Spark 4.1 reader](https://github.com/Transductive/lakecursor/blob/v0.0.3/apache-spark/apache-iceberg/v4.1.x/README.md)
-and registers the adapter through Java's `ServiceLoader`. The same Spark
-application JAR runs with or without it.
+Only the plugin builds download the [Lakecursor v0.0.4 SDK](https://github.com/Transductive/lakecursor/releases/tag/v0.0.4).
+They verify its SHA-256 digest and use `tar` to extract the matching Spark 4.1
+reader. Each JAR registers one adapter through Java's `ServiceLoader`. Use the
+plugin from the same Open Lake Upsert release as the application JAR.
 
 ## Run Spark
 
@@ -559,7 +560,7 @@ unique to this pipeline and accessible through Spark's Hadoop filesystem.
 spark-submit \
   --class openlakeupsert.Main \
   --packages org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0,com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.21.2 \
-  target/scala-2.13/open-lake-upsert_2.13-0.0.2.jar examples/rest.yaml
+  target/scala-2.13/open-lake-upsert_2.13-0.0.3.jar examples/rest.yaml
 ```
 
 For Glue, set `ICEBERG_WAREHOUSE` to an S3 URI, configure the AWS region and credentials
@@ -569,7 +570,7 @@ through the AWS SDK provider chain and set `CHECKPOINT_LOCATION`.
 spark-submit \
   --class openlakeupsert.Main \
   --packages org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0,org.apache.iceberg:iceberg-aws-bundle:1.12.0,com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.21.2 \
-  target/scala-2.13/open-lake-upsert_2.13-0.0.2.jar examples/glue.yaml
+  target/scala-2.13/open-lake-upsert_2.13-0.0.3.jar examples/glue.yaml
 ```
 
 Spark must be able to read the YAML file on the driver. Use `--files` to distribute

@@ -15,18 +15,20 @@ RUN --mount=type=cache,target=/root/.sbt \
     java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
       -jar /tmp/sbt.jar stageBasis
 
-# Only the lakecursor target needs the optional SDK and service provider.
+# Resolve and package the optional readers only for the reporting targets.
 FROM build AS plugin-build
 WORKDIR /src
 COPY build.sbt ./
-COPY project/build.properties project/
+COPY project/build.properties project/LakecursorBuild.scala project/
 COPY duckdb/microbatch-upsert/build.sbt duckdb/microbatch-upsert/
 COPY apache-spark/lakecursor-plugin/build.sbt apache-spark/lakecursor-plugin/
+COPY apache-spark/delta-lakecursor-plugin/build.sbt apache-spark/delta-lakecursor-plugin/
 COPY apache-spark/lakecursor-plugin/src/main apache-spark/lakecursor-plugin/src/main
+COPY apache-spark/delta-lakecursor-plugin/src/main apache-spark/delta-lakecursor-plugin/src/main
 RUN --mount=type=cache,target=/root/.sbt \
     --mount=type=cache,target=/root/.cache/coursier \
     java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
-      -jar /tmp/sbt.jar lakecursorPlugin/package
+      -jar /tmp/sbt.jar lakecursorPlugin/package deltaLakecursorPlugin/package
 
 FROM ${BASIS_IMAGE} AS basis
 
@@ -80,6 +82,10 @@ ADD --chmod=0644 --checksum=sha256:dd7e49ffa4ac9b215bed846581991259e3aec9bb2fa08
     /opt/spark/jars/
 RUN --mount=from=build,source=/src/apache-spark/streaming-upsert/target/basis/iceberg-jars,target=/tmp/required-jars \
     set -eu; while read -r jar; do test -r "$SPARK_HOME/jars/$jar"; done < /tmp/required-jars
+
+FROM delta AS delta-lakecursor
+COPY --from=plugin-build --chmod=0644 /src/apache-spark/delta-lakecursor-plugin/target/open-lake-upsert-delta-lakecursor.jar /opt/spark/
+CMD ["spark-submit", "--master", "local[2]", "--jars", "/opt/spark/open-lake-upsert-delta-lakecursor.jar", "--class", "openlakeupsert.Main", "/opt/spark/open-lake-upsert.jar", "/config/pipeline.yaml"]
 
 FROM iceberg AS lakecursor
 COPY --from=plugin-build --chmod=0644 /src/apache-spark/lakecursor-plugin/target/open-lake-upsert-lakecursor.jar /opt/spark/

@@ -5,6 +5,12 @@ format: delta
 spark:
   spark.sql.catalogImplementation: hive
 
+# Install the Delta Lakecursor plugin before enabling source progress reports.
+lakecursor:
+  enabled: false
+  endpoint: ${LAKECURSOR_ENDPOINT}
+  reportCheckpoints: false
+
 source:
   # The source owner must enable Delta Change Data Feed.
   table: spark_catalog.raw.customers

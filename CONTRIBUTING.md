@@ -3,12 +3,13 @@
 ## Build and test
 
 Use JDK 17 and sbt from the repository root to match [CI](.github/workflows/ci.yml).
-The first command tests and packages Spark and DuckDB. The second builds the
-optional Lakecursor plugin separately and downloads the pinned reader SDK.
+The first command tests and packages Spark and DuckDB. The other commands test and package
+the optional adapters using the pinned Lakecursor reader SDK.
 
 ```sh
 sbt -batch test package
 sbt -batch lakecursorPlugin/test lakecursorPlugin/package
+sbt -batch deltaLakecursorPlugin/test deltaLakecursorPlugin/package
 ```
 
 For changes to streaming behavior, run the [Iceberg](README.md#try-it-locally)

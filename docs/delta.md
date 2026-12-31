@@ -101,8 +101,57 @@ generated MERGE. A custom `merge.sql` owns all update and delete behavior.
   reviewing the change. Renames, removals and incompatible types are unsupported.
 - Use column names in `sink.partitionBy` or supply an explicit
   `CREATE TABLE {{sink}} (...) USING DELTA`. Iceberg format versions,
-  write modes and sort orders do not apply. The current Lakecursor plugin
-  supports Iceberg only.
+  write modes and sort orders do not apply.
+
+## Optional Lakecursor reporting
+
+Upgrade the [Lakecursor server to v0.0.4](https://github.com/Transductive/lakecursor/releases/tag/v0.0.4)
+or later before enabling Delta reporting. The [example](../apache-spark/streaming-upsert/examples/delta.yaml)
+leaves it off. Omit the block or set `enabled: false` to run without a plugin,
+a server or reporting environment variables.
+
+For Docker, build the reporting image from the repository root. Its default
+command loads the Delta adapter. Pass `-e LAKECURSOR_ENDPOINT` to the driver.
+
+```sh
+docker build --target delta-lakecursor -f apache-spark/streaming-upsert/Dockerfile \
+  -t open-lake-upsert:4.1.4-delta-lakecursor .
+```
+
+For [spark-submit](#run-with-spark-submit), run `sbt deltaLakecursorPlugin/package`
+from the repository root. Add the following option before the application JAR.
+
+```sh
+--jars apache-spark/delta-lakecursor-plugin/target/open-lake-upsert-delta-lakecursor.jar
+```
+
+Set `LAKECURSOR_ENDPOINT` and enable the plugin in your pipeline YAML.
+
+```yaml
+lakecursor:
+  enabled: true
+  endpoint: ${LAKECURSOR_ENDPOINT}
+  reportCheckpoints: false
+```
+
+The query name defaults to the fully qualified sink name. The dataset defaults
+to `delta:<source table UUID>`. Set `queryName` and `dataset` to override those
+labels. Use a new dataset alias if you replace the source. The driver gets
+the source location from `DESCRIBE DETAIL` and keeps reading by catalog name.
+The [Delta listener](https://github.com/Transductive/lakecursor/blob/v0.0.4/apache-spark/delta-lake/v4.1.x/README.md)
+uses that location locally and sends no paths or row payloads.
+
+Lakecursor reports the last fully processed **source commit** from Spark's
+offsets. A batch ending at the start of version 4 reports version 3, even if
+the last change deleted a row. A partial initial snapshot does not advance
+the position. Set `reportCheckpoints: true` for durable Spark checkpoints to
+report the checkpoint position separately. Lag can be unknown when log
+history is incomplete.
+
+Enabling reporting without the Delta plugin fails before sink creation or
+checkpoint changes. Once running, reporting is best effort. A server outage
+does not stop the MERGE. You can add or remove the plugin across restarts
+with the same Spark checkpoint. See [driver authentication and proxy settings](spark.md#optional-lakecursor-reporting).
 
 ## Run with spark-submit
 
@@ -115,7 +164,7 @@ sbt streamingUpsert/package
 spark-submit \
   --class openlakeupsert.Main \
   --packages io.delta:delta-spark_4.1_2.13:4.5.0,com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.21.2 \
-  apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-0.0.2.jar \
+  apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-0.0.3.jar \
   apache-spark/streaming-upsert/examples/delta.yaml
 ```
 
