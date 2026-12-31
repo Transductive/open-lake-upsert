@@ -3,26 +3,26 @@ ARG BASIS_IMAGE=ghcr.io/transductive/basis/spark-jvm-python3:4.1.4
 FROM maven:3.10.2-eclipse-temurin-27@sha256:f290c21ed5f807f94c4d9cb4bfd7d73fa2be3b3905ee508130352935eea0e23f AS build
 ADD --checksum=sha256:f01b20d7dd6f74bba381a069aebf9f953fe918d6e38fb21b439169e8c0ec6f49 \
     https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/1.13.2/sbt-launch-1.13.2.jar /tmp/sbt.jar
-WORKDIR /src/apache-spark/streaming-upsert
-COPY LICENSE /src/LICENSE
-COPY apache-spark/streaming-upsert/project/build.properties project/
-COPY apache-spark/streaming-upsert/build.sbt ./
-COPY shared/src/main/scala /src/shared/src/main/scala
-COPY apache-spark/streaming-upsert/src/main/scala src/main/scala
-RUN --mount=type=cache,target=/root/.sbt \
-    --mount=type=cache,target=/root/.cache/coursier \
-    printf '[repositories]\ncentral: https://repo.maven.apache.org/maven2/\n' > /tmp/repos && \
-    java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
-      -jar /tmp/sbt.jar stageBasis
-
-# Resolve and package the optional readers only for the reporting targets.
-FROM build AS plugin-build
+# Use the same sbt project and Zinc analysis for the core and reporting stages.
+# Loading the build definitions does not resolve the optional Lakecursor SDK.
 WORKDIR /src
-COPY build.sbt ./
+COPY LICENSE build.sbt ./
 COPY project/build.properties project/LakecursorBuild.scala project/
 COPY duckdb/microbatch-upsert/build.sbt duckdb/microbatch-upsert/
 COPY apache-spark/lakecursor-plugin/build.sbt apache-spark/lakecursor-plugin/
 COPY apache-spark/delta-lakecursor-plugin/build.sbt apache-spark/delta-lakecursor-plugin/
+COPY apache-spark/streaming-upsert/build.sbt apache-spark/streaming-upsert/
+COPY shared/src/main/scala shared/src/main/scala
+COPY apache-spark/streaming-upsert/src/main/scala apache-spark/streaming-upsert/src/main/scala
+RUN --mount=type=cache,target=/root/.sbt \
+    --mount=type=cache,target=/root/.cache/coursier \
+    printf '[repositories]\ncentral: https://repo.maven.apache.org/maven2/\n' > /tmp/repos && \
+    java -XX:ActiveProcessorCount=4 -Dsbt.override.build.repos=true -Dsbt.repository.config=/tmp/repos \
+      -jar /tmp/sbt.jar streamingUpsert/stageBasis && \
+    test ! -e target/lakecursor
+
+# Resolve and package the optional readers only for the reporting targets.
+FROM build AS plugin-build
 COPY apache-spark/lakecursor-plugin/src/main apache-spark/lakecursor-plugin/src/main
 COPY apache-spark/delta-lakecursor-plugin/src/main apache-spark/delta-lakecursor-plugin/src/main
 RUN --mount=type=cache,target=/root/.sbt \
