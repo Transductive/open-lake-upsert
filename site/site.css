@@ -1,0 +1,26 @@
+@import url("project.css");
+
+.choices { justify-content: center; margin: 22px 0; }
+.flow { display: grid; grid-template-columns: 1fr 12% 1fr; align-items: center; }
+h3 { color: var(--quiet); font: 12px var(--font-mono); margin: 0 0 7px; }
+.flow svg { width: 100%; padding: 0 8px; margin-top: 20px; stroke: var(--accent); fill: none; stroke-width: 1.4; }
+.flow code {
+    display: flex;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border: 1px solid var(--rule);
+    border-radius: 7px;
+    background: var(--panel);
+}
+.flow code + code { margin-top: 4px; }
+#stored code { background: var(--wash); color: var(--accent); border-color: var(--accent); }
+#explanation { border-block: 1px solid var(--rule); padding: 13px 0; margin-top: 22px; }
+@media (max-width: 580px) {
+    .choices button { padding: 8px; font-size: 12px; }
+    .flow { grid-template-columns: 1fr; gap: 10px; }
+    .flow svg { display: none; }
+}
+@media (max-width: 360px) {
+    .choices { gap: 4px; }
+    .choices button { padding-inline: 5px; font-size: 11px; }
+}
