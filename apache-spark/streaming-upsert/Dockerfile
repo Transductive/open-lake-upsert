@@ -1,6 +1,6 @@
 # Build from the repository root. Override with a local Basis tag or an immutable GHCR digest.
 ARG BASIS_IMAGE=ghcr.io/transductive/basis/spark-jvm-python3:4.1.4
-FROM maven:3.9.16-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584 AS build
+FROM maven:3.10.2-eclipse-temurin-27@sha256:f290c21ed5f807f94c4d9cb4bfd7d73fa2be3b3905ee508130352935eea0e23f AS build
 ADD --checksum=sha256:f01b20d7dd6f74bba381a069aebf9f953fe918d6e38fb21b439169e8c0ec6f49 \
     https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/1.13.2/sbt-launch-1.13.2.jar /tmp/sbt.jar
 WORKDIR /src/apache-spark/streaming-upsert
