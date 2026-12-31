@@ -1,10 +1,10 @@
 name := "open-lake-upsert"
 version := "0.0.3"
-scalaVersion := "2.13.17"
+scalaVersion := "3.10.1"
 
 Compile / packageBin / mappings += (baseDirectory.value.getParentFile.getParentFile / "LICENSE") -> "META-INF/LICENSE"
 
-val sparkVersion = "4.1.4"
+val sparkVersion = "4.3.0"
 val sparkLine = sparkVersion.split('.').take(2).mkString(".")
 val icebergSparkRuntime = s"iceberg-spark-runtime-$sparkLine"
 val deltaVersion = "4.5.0"
@@ -20,7 +20,7 @@ libraryDependencies ++= Seq(
   "com.fasterxml.jackson.module" %% "jackson-module-scala" % jacksonVersion % Provided,
   "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
   "io.delta" %% s"delta-spark_$sparkLine" % deltaVersion % Test,
-  "org.scalameta" %% "munit" % "1.2.0" % Test
+  "org.scalameta" %% "munit" % "1.3.7" % Test
 )
 
 // Let the container build verify the actual runtime JARs against the compile-time versions.

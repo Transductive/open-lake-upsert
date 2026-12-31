@@ -1,6 +1,6 @@
 name := "duckdb-microbatch-upsert"
 version := "0.0.3"
-scalaVersion := "2.13.18"
+scalaVersion := "3.10.1"
 
 Compile / packageBin / mappings += (baseDirectory.value.getParentFile.getParentFile / "LICENSE") -> "META-INF/LICENSE"
 
