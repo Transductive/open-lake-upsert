@@ -3,6 +3,8 @@
 ## Build and test
 
 Use JDK 17 and sbt from the repository root to match [CI](.github/workflows/ci.yml).
+Documentation-only PRs and pushes skip sbt and Docker. The site has its own
+static checks. A manual CI run always exercises both build jobs.
 The first command tests and packages Spark and DuckDB. The other commands test and package
 the optional adapters using the pinned Lakecursor reader SDK.
 
