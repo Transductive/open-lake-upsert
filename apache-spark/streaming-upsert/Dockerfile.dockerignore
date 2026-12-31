@@ -10,7 +10,6 @@
 !apache-spark/lakecursor-plugin/build.sbt
 !apache-spark/lakecursor-plugin/src/main/scala/**/*.scala
 !apache-spark/lakecursor-plugin/src/main/resources/META-INF/services/openlakeupsert.ReportingPlugin
-!apache-spark/streaming-upsert/project/build.properties
 !apache-spark/streaming-upsert/build.sbt
 !apache-spark/streaming-upsert/src/main/scala/**/*.scala
 !shared/src/main/scala/**/*.scala
