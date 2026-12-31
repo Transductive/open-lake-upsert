@@ -8,7 +8,7 @@ selects one change per key and applies it with a single SQL `MERGE INTO`.
 | [Apache Iceberg](docs/spark.md) (default) | Event time or sequence columns from YAML | Append a soft-delete marker |
 | [Delta Lake](docs/delta.md) (`format: delta`) | Latest Delta commit wins | A physical delete removes the matching row |
 
-[Try Iceberg locally](#try-it-locally) · [Try Delta locally](docs/delta.md#try-it-locally) · [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) · [REST catalog](apache-spark/streaming-upsert/examples/rest.yaml) · [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml)
+[Project site](https://transductive.github.io/open-lake-upsert/) · [Try Iceberg locally](#try-it-locally) · [Try Delta locally](docs/delta.md#try-it-locally) · [AWS Glue](apache-spark/streaming-upsert/examples/glue.yaml) · [REST catalog](apache-spark/streaming-upsert/examples/rest.yaml) · [Custom SQL](apache-spark/streaming-upsert/examples/custom.yaml)
 
 ## Iceberg example
 
