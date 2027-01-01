@@ -1,4 +1,4 @@
-# A checkpoint and a soft delete
+# A Checkpoint and a Soft Delete
 
 The [example](../apache-spark/streaming-upsert/tests/basis-smoke.sh) runs two
 bounded Spark jobs against the same Iceberg warehouse. The first writes Alice.
@@ -7,7 +7,7 @@ by a delete for the same key.
 
 ![Spark deduplicates two events for ID 7, merges the latest version into Iceberg and checkpoints the stream. Lakecursor optionally tracks Spark streaming progress and lag.](architecture.svg)
 
-## Try it locally
+## Try It Locally
 
 From the repository root, [build the Basis application image](spark.md#run-spark-on-basis)
 and run the [offline smoke test](spark.md#offline-smoke-test). It runs Spark
@@ -18,7 +18,7 @@ Look for `resumed the checkpoint and preserved Alicia at sequence 3` in the
 output. The delete advances the sequence. That prevents an older event from
 reintroducing the record. The stored name remains Alicia.
 
-## Configure your Iceberg stream
+## Configure Your Iceberg Stream
 
 Start with the catalog settings from the [Glue](../apache-spark/streaming-upsert/examples/glue.yaml)
 or [REST](../apache-spark/streaming-upsert/examples/rest.yaml) example.

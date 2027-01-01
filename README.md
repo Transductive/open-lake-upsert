@@ -10,7 +10,7 @@ what counts as a newer change and how a delete reaches the sink.
 | [Apache Iceberg](docs/spark.md) (default) | Event time or sequence columns from YAML | An appended marker flags the row as deleted |
 | [Delta Lake](docs/delta.md) (`format: delta`) | Latest Delta commit wins | A physical delete removes the matching row |
 
-## A customer record
+## A Customer Record
 
 Suppose the sink holds Alice at sequence 1. The next batch contains a name
 change to Alicia at sequence 2 and a soft delete at sequence 3. With Iceberg
@@ -30,7 +30,7 @@ marks the row deleted. A late copy of sequence 2 cannot restore the row.
 The DuckDB module is an experimental YAML validator. The streaming behavior
 described here applies to Spark.
 
-[Project site](https://transductive.github.io/open-lake-upsert/) · [Build and test](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Project site](https://transductive.github.io/open-lake-upsert/) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 

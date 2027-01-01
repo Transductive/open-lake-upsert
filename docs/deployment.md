@@ -1,4 +1,4 @@
-# Deploying a stream
+# Deploying a Stream
 
 Choose one source and sink format per pipeline. Give each stream its own
 durable checkpoint and keep it across restarts. Run the commands in the
