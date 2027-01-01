@@ -1,9 +1,12 @@
 # Open Lake Upsert
 
-Open Lake Upsert applies changes from one table to another with Spark
-Structured Streaming. Each micro-batch selects one change per key and
-applies the changes in one SQL `MERGE INTO`. The source format determines
-what counts as a newer change and how a delete reaches the sink.
+Open Lake Upsert uses Spark Structured Streaming to maintain the latest state
+of each key in an Iceberg or Delta Lake table. Downstream queries can read
+that state directly without replaying the source table's change history.
+
+Each micro-batch selects one change per key and applies the changes in one
+SQL `MERGE INTO`. The source format determines how the stream orders changes
+and handles deletes.
 
 | Source and sink | Ordering | Deletes |
 | --- | --- | --- |
