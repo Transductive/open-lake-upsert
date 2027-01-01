@@ -1,12 +1,13 @@
 # Open Lake Upsert
 
-Open Lake Upsert uses Spark Structured Streaming to maintain the latest state
-of each key in an Iceberg or Delta Lake table. Downstream queries can read
-that state directly without replaying the source table's change history.
+Open Lake Upsert investigates how to maintain the current state of a table
+from a stream of changes. We study which update or delete should take
+effect when changes arrive out of order or a job replays part of the
+stream after a restart.
 
-Each micro-batch selects one change per key and applies the changes in one
-SQL `MERGE INTO`. The source format determines how the stream orders changes
-and handles deletes.
+The implementation uses Spark Structured Streaming with Iceberg and Delta
+Lake. Each micro-batch selects one change per key and applies the changes
+in a single SQL `MERGE INTO`.
 
 | Source and sink | Ordering | Deletes |
 | --- | --- | --- |
@@ -33,10 +34,10 @@ marks the row deleted. A late copy of sequence 2 cannot restore the row.
 The DuckDB module is an experimental YAML validator. The streaming behavior
 described here applies to Spark.
 
-[Project site](https://transductive.github.io/open-lake-upsert/) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
-
 ## License
 
 [Apache License 2.0](LICENSE). Each optional plugin bundles its matching
 [Lakecursor reader](https://github.com/Transductive/lakecursor/tree/v0.0.4)
 with its own MIT license and notice.
+
+[Transductive OSS](https://transductive.github.io/) · [Project site](https://transductive.github.io/open-lake-upsert/) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
