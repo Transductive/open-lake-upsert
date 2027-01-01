@@ -23,40 +23,72 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Test the change classifier
+        run: bash .github/test-ci-scope.sh
       - id: scope
         name: Classify changes
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash "$GITHUB_WORKSPACE/.github/ci-scope.sh"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.scope.outputs.mode != 'docs'
         with:
           distribution: temurin
           java-version: '17'
           cache: sbt
       - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
-        if: steps.scope.outputs.mode == 'full'
-      - name: Build Spark and DuckDB without Lakecursor
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.scope.outputs.mode != 'docs'
+      - name: Test and package the selected modules without Lakecursor
+        if: steps.scope.outputs.mode != 'docs'
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
         run: |
-          sbt -batch test package
+          # Exclude only the other format's suite. Shared and new suites still run.
+          case "$MODE" in
+            duckdb)  sbt -batch microbatchUpsert/test microbatchUpsert/package ;;
+            iceberg) sbt -batch 'streamingUpsert/testOnly -openlakeupsert.DeltaUpsertSuite' streamingUpsert/package ;;
+            delta)   sbt -batch 'streamingUpsert/testOnly -openlakeupsert.SparkUpsertSuite' streamingUpsert/package ;;
+            full)    sbt -batch test package ;;
+            *) exit 1 ;;
+          esac
           test ! -d target/lakecursor
           test ! -d apache-spark/lakecursor-plugin/target/lakecursor
           test ! -d apache-spark/delta-lakecursor-plugin/target/lakecursor
+          if [[ "$MODE" == duckdb ]]; then
+            test ! -d apache-spark/streaming-upsert/target
+            exit 0
+          fi
           jar tf apache-spark/streaming-upsert/target/scala-2.13/open-lake-upsert_2.13-*.jar > "$RUNNER_TEMP/core-jar"
           if grep -E '^(io/transductive/lakecursor/|openlakeupsert/(Delta)?LakecursorPlugin|META-INF/services/openlakeupsert.ReportingPlugin)' "$RUNNER_TEMP/core-jar"; then
             echo "Unexpected Lakecursor SDK or plugin in the core JAR" >&2
             exit 1
           fi
-      - name: Test and package the optional reporting plugins
-        if: steps.scope.outputs.mode == 'full'
+      - name: Test and package the selected reporting plugins
+        if: steps.scope.outputs.mode != 'docs' && steps.scope.outputs.mode != 'duckdb'
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
         run: |
-          sbt -batch lakecursorPlugin/test lakecursorPlugin/package deltaLakecursorPlugin/test deltaLakecursorPlugin/package
-          jar tf apache-spark/lakecursor-plugin/target/open-lake-upsert-lakecursor.jar > "$RUNNER_TEMP/iceberg-jar"
-          jar tf apache-spark/delta-lakecursor-plugin/target/open-lake-upsert-delta-lakecursor.jar > "$RUNNER_TEMP/delta-jar"
-          if grep -F 'LakecursorDeltaSpark.class' "$RUNNER_TEMP/iceberg-jar" || grep -F 'LakecursorSpark.class' "$RUNNER_TEMP/delta-jar"; then
-            echo "Unexpected Lakecursor reader in the other format's plugin" >&2
-            exit 1
+          tasks=()
+          if [[ "$MODE" != delta ]]; then
+            tasks+=(lakecursorPlugin/test lakecursorPlugin/package)
+          fi
+          if [[ "$MODE" != iceberg ]]; then
+            tasks+=(deltaLakecursorPlugin/test deltaLakecursorPlugin/package)
+          fi
+          sbt -batch "${tasks[@]}"
+
+          check_plugin() {
+            jar tf "$1" > "$RUNNER_TEMP/plugin-jar"
+            if grep -F "$2" "$RUNNER_TEMP/plugin-jar"; then
+              echo "Unexpected Lakecursor reader in $1" >&2
+              exit 1
+            fi
+          }
+          if [[ "$MODE" != delta ]]; then
+            check_plugin apache-spark/lakecursor-plugin/target/open-lake-upsert-lakecursor.jar LakecursorDeltaSpark.class
+          fi
+          if [[ "$MODE" != iceberg ]]; then
+            check_plugin apache-spark/delta-lakecursor-plugin/target/open-lake-upsert-delta-lakecursor.jar LakecursorSpark.class
           fi
 
   images:
@@ -79,7 +111,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash "$GITHUB_WORKSPACE/.github/ci-scope.sh"
       - name: Build and smoke test the default image on Java 17
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'iceberg'
         run: |
           docker build -f Dockerfile -t open-lake-upsert:ci ../..
           docker run --rm --network none --hostname localhost --read-only \
@@ -87,7 +119,7 @@ jobs:
             -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=17 \
             open-lake-upsert:ci bash /tests/basis-smoke.sh
       - name: Build and smoke test reporting on Java 21
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'iceberg'
         run: |
           docker build --target lakecursor -f Dockerfile -t open-lake-upsert:ci-lakecursor ../..
           server=$(docker run --rm -d --network none --hostname localhost -e LAKECURSOR_DATABASE_URL=memory \
@@ -98,7 +130,7 @@ jobs:
             -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=21 -e LAKECURSOR_ENDPOINT=http://127.0.0.1:7878 \
             open-lake-upsert:ci-lakecursor bash /tests/basis-smoke.sh
       - name: Verify Delta Change Data Feed updates and deletes after restart
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'delta'
         run: |
           docker build --target delta -f Dockerfile -t open-lake-upsert:ci-delta ../..
           docker run --rm --network none --hostname localhost --read-only \
@@ -106,7 +138,7 @@ jobs:
             -v "$PWD/tests:/tests:ro" -e JAVA_VERSION=17 \
             open-lake-upsert:ci-delta bash /tests/delta-smoke.sh
       - name: Verify Delta reporting on and off with one checkpoint
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'delta'
         run: |
           docker build --target delta-lakecursor -f Dockerfile -t open-lake-upsert:ci-delta-lakecursor ../..
           server=$(docker run --rm -d --network none --hostname localhost -e LAKECURSOR_DATABASE_URL=memory "$LAKECURSOR_IMAGE")
