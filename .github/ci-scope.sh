@@ -3,7 +3,11 @@
 # Disabling rename detection keeps the deleted source visible for code renamed into docs.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-docs=(
+# Documentation and repository metadata that cannot affect the build.
+non_code=(
+  ':(exclude).github/CODEOWNERS'
+  ':(exclude).github/dependabot.yml'
+  ':(exclude).github/workflows/pages.yml' # Checked by the project site workflow.
   ':(exclude,glob)**/*.md'
   ':(exclude,glob)docs/**/*.'{png,svg}
   ':(exclude,glob)site/**/*.'{css,html,js,png,jpg,svg,txt,woff2,scss}
@@ -34,7 +38,7 @@ if [[ "$GITHUB_EVENT_NAME" == pull_request ||
     echo "Empty change set, running all checks"
   elif [[ $? == 1 ]]; then
     # Only narrow the run if a single component accounts for the entire code diff.
-    code=(. "${docs[@]}")
+    code=(. "${non_code[@]}")
     if "${diff[@]}" "${code[@]}"; then
       mode=docs
     elif [[ $? == 1 ]] && "${diff[@]}" "${code[@]}" "${duckdb[@]/#/:(exclude)}"; then

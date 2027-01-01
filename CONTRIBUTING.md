@@ -3,8 +3,9 @@
 ## Build and test
 
 Use JDK 17 and sbt from the repository root to match [CI](.github/workflows/ci.yml).
-Documentation-only PRs and pushes skip sbt and Docker. The site has its own
-static checks. The [CI classifier](.github/ci-scope.sh) selects checks for
+Changes confined to documentation, CODEOWNERS, Dependabot configuration or
+the Pages workflow skip sbt and Docker. The site has its own static checks.
+The [CI classifier](.github/ci-scope.sh) selects checks for
 changes confined to one component.
 
 - DuckDB sources run `sbt -batch microbatchUpsert/test microbatchUpsert/package` without Spark or Docker.
