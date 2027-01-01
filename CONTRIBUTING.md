@@ -23,10 +23,22 @@ sbt -batch lakecursorPlugin/test lakecursorPlugin/package
 sbt -batch deltaLakecursorPlugin/test deltaLakecursorPlugin/package
 ```
 
-For changes to streaming behavior, run the [Iceberg](README.md#try-it-locally)
+For changes to streaming behavior, run the [Iceberg](docs/iceberg-example.md#try-it-locally)
 or [Delta Lake](docs/delta.md#try-it-locally) Docker example. Include a
 restart test when changing checkpoint, ordering or delete behavior. Keep the
 core JAR independent of Lakecursor.
+
+## Package a single component
+
+| Component | Status | Build from the repository root |
+| --- | --- | --- |
+| [Spark streaming upsert](apache-spark/streaming-upsert/) | Runs on [Basis](docs/spark.md#run-spark-on-basis) or [spark-submit](docs/spark.md#run-spark) | `sbt streamingUpsert/package` |
+| [Lakecursor for Iceberg](apache-spark/lakecursor-plugin/) | [Optional snapshot progress and lag](docs/spark.md#optional-lakecursor-reporting) | `sbt lakecursorPlugin/package` |
+| [Lakecursor for Delta](apache-spark/delta-lakecursor-plugin/) | [Optional CDF commit progress and lag](docs/delta.md#optional-lakecursor-reporting) | `sbt deltaLakecursorPlugin/package` |
+| [DuckDB micro-batch upsert](duckdb/microbatch-upsert/) | Experimental scaffold. Validates YAML only. | `sbt microbatchUpsert/package` |
+
+The default build skips the Lakecursor SDK. See [the subproject guide](docs/spark.md#build-the-subprojects)
+for JAR locations and [deployment](docs/deployment.md) for runtime configuration.
 
 ## Pull requests
 
